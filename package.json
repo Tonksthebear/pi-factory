@@ -2,6 +2,7 @@
   "name": "pi-factory",
   "version": "0.1.0",
   "description": "Self-contained Pi coding agent plugin that runs Factory tasks, worktrees, gates, and cross-family reviews on top of pi-durable",
+  "license": "MIT",
   "type": "module",
   "main": "./dist/src/index.js",
   "keywords": [
