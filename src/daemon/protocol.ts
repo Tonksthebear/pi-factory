@@ -1,0 +1,70 @@
+// Local Unix-socket NDJSON protocol for pi-factoryd.
+import { join } from "node:path";
+import type { FactoryEvent } from "../host/types.js";
+
+export const PI_FACTORY_HUMAN_TOKEN_ENV = "PI_FACTORY_HUMAN_TOKEN";
+
+export interface DaemonPaths {
+  dataDir: string;
+  socketPath: string;
+  pidPath: string;
+  lockPath: string;
+  humanTokenPath: string;
+}
+
+export function daemonPaths(dataDir: string, socketPath?: string): DaemonPaths {
+  return {
+    dataDir,
+    socketPath: socketPath ?? join(dataDir, "factoryd.sock"),
+    pidPath: join(dataDir, "factoryd.pid"),
+    lockPath: join(dataDir, "factoryd.lock"),
+    humanTokenPath: join(dataDir, "factoryd.token"),
+  };
+}
+
+export interface DaemonIdentity {
+  kind: "human" | "thread";
+  role: string;
+  threadId?: string;
+  ownTaskKeys: string[];
+  ownProjectIds: string[];
+  /** Task keys observable via worker assignment or task watches. */
+  scopedTaskKeys?: string[];
+  /** Project IDs observable via project delegate bindings or project watches. */
+  scopedProjectIds?: string[];
+}
+
+export type DaemonRequest =
+  | { id: string; method: "ping" }
+  | { id: string; method: "status"; token?: string }
+  | { id: string; method: "whoami"; token?: string }
+  | { id: string; method: "card_owner"; cardId: string; token?: string }
+  | { id: string; method: "subscribe_events"; token?: string }
+  | { id: string; method: "shutdown"; token?: string }
+  | { id: string; method: "op"; name: string; input: Record<string, unknown>; token?: string; claimedThreadId?: string }
+  | { id: string; method: "command"; line: string; token?: string; claimedThreadId?: string }
+  | { id: string; method: "add_project"; input: { id: string; repoPath: string; keyPrefix: string; pipeline?: unknown }; token?: string; claimedThreadId?: string };
+
+export type DaemonErrorCode = "FORBIDDEN" | "FACTORY_ERROR" | "INTERNAL";
+
+export type DaemonResponse =
+  | { id: string; ok: true; result: unknown; text?: string }
+  | { id: string; ok: false; error: string; code: DaemonErrorCode };
+
+export interface DaemonPushEvent {
+  type: "event";
+  event: FactoryEvent;
+}
+
+export type DaemonServerFrame = DaemonResponse | DaemonPushEvent;
+
+export interface DaemonStatus {
+  pid: number;
+  socketPath: string;
+  startedAt: number;
+  activeTasks: number;
+}
+
+export function encodeFrame(payload: DaemonRequest | DaemonServerFrame): string {
+  return `${JSON.stringify(payload)}\n`;
+}

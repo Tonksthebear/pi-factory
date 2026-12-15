@@ -1,0 +1,45 @@
+{
+  "name": "pi-factory",
+  "version": "0.1.0",
+  "description": "Self-contained Pi coding agent plugin that runs Factory tasks, worktrees, gates, and cross-family reviews on top of pi-durable",
+  "type": "module",
+  "main": "./dist/src/index.js",
+  "keywords": [
+    "pi-package"
+  ],
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "pi": {
+    "extensions": [
+      "./dist/src/extension/index.js"
+    ]
+  },
+  "bin": {
+    "pi-factory": "./dist/src/daemon/cli.js",
+    "pi-factoryd": "./dist/src/daemon/entry.js"
+  },
+  "scripts": {
+    "build": "tsc",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "dependencies": {
+    "@earendil-works/chord": "1.10.0",
+    "@earendil-works/pi-ai": "1.10.0",
+    "@earendil-works/pi-coding-agent": "1.10.0",
+    "@earendil-works/pi-durable": "1.10.0",
+    "better-sqlite3": "^12.0.0",
+    "zod": "^4.6.5"
+  },
+  "devDependencies": {
+    "@types/better-sqlite3": "^7.6.12",
+    "@types/node": "^22.0.0",
+    "typescript": "^5.7.0",
+    "vitest": "^3.2.0"
+  }
+}

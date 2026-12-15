@@ -1,0 +1,376 @@
+// Local Unix-socket daemon server (pi-factoryd): acquires exclusive DaemonLock BEFORE opening any SQLite store or
+// pi-durable harness, holds the lock through host shutdown, and authenticates human and per-thread callers separately
+// using cryptographic bearer tokens so tokenless socket connections never obtain human authority.
+import { randomBytes, timingSafeEqual } from "node:crypto";
+import { chmodSync, existsSync, mkdirSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { createServer, type Server, type Socket } from "node:net";
+import type { Actor } from "../engine/engine.js";
+import { FactoryError, Forbidden } from "../errors.js";
+import type { Factory } from "../factory.js";
+import type { FactoryEvent } from "../host/types.js";
+import { parseOperationInput, runCommandLine, type AnyOperation } from "../operations/registry.js";
+import { DaemonAlreadyRunningError, DaemonLock } from "./lock.js";
+import {
+  daemonPaths,
+  encodeFrame,
+  type DaemonIdentity,
+  type DaemonPaths,
+  type DaemonRequest,
+  type DaemonResponse,
+  type DaemonServerFrame,
+  type DaemonStatus,
+} from "./protocol.js";
+
+export { DaemonAlreadyRunningError };
+
+export interface DaemonServerOptions {
+  dataDir: string;
+  socketPath?: string;
+  /**
+   * Factory opener invoked ONLY AFTER the exclusive daemon lock is acquired, so losing contenders never open
+   * SQLite stores or run recovery. Provide either `openFactory` or `factory`.
+   */
+  openFactory?: (context: { dataDir: string; socketPath: string }) => Promise<Factory>;
+  factory?: Factory;
+  /** Optional explicit human bearer token; a 32-byte random token is generated and persisted (0600) by default. */
+  humanToken?: string;
+  /** Whether close() also closes factory.host before releasing the exclusive lock (default true when openFactory is used). */
+  closeHostOnShutdown?: boolean;
+}
+
+function writeAtomicSecret(path: string, value: string): void {
+  const tmp = `${path}.tmp.${process.pid}`;
+  writeFileSync(tmp, `${value}\n`, { encoding: "utf8", mode: 0o600 });
+  chmodSync(tmp, 0o600);
+  renameSync(tmp, path);
+}
+
+function constantTimeEquals(a: string, b: string): boolean {
+  const left = Buffer.from(a, "utf8");
+  const right = Buffer.from(b, "utf8");
+  return left.length === right.length && timingSafeEqual(left, right);
+}
+
+type ResolvedAuth =
+  | { actor: null; role: "human" }
+  | { actor: { threadId: string; vouched: true }; role: string; token: string };
+
+type EventSubscription =
+  | { kind: "human" }
+  | { kind: "thread"; threadId: string; token: string };
+
+export class DaemonServer {
+  readonly paths: DaemonPaths;
+  readonly startedAt: number;
+  readonly humanToken: string;
+  readonly #opsByName: Map<string, AnyOperation>;
+  readonly #sockets = new Set<Socket>();
+  readonly #eventSubscribers = new Map<Socket, EventSubscription>();
+  readonly #recentEvents: FactoryEvent[] = [];
+  readonly #unsubscribeEvents: () => void;
+  #closed = false;
+
+  private constructor(
+    paths: DaemonPaths,
+    private readonly lock: DaemonLock,
+    private readonly server: Server,
+    readonly factory: Factory,
+    humanToken: string,
+    private readonly closeHostOnShutdown: boolean,
+  ) {
+    this.paths = paths;
+    this.startedAt = Date.now();
+    this.humanToken = humanToken;
+    this.#opsByName = new Map(factory.operations.map((op) => [op.name, op]));
+    this.#unsubscribeEvents = factory.host.events.subscribe((event) => {
+      this.#recentEvents.push(event);
+      if (this.#recentEvents.length > 50) this.#recentEvents.splice(0, this.#recentEvents.length - 50);
+      for (const [subscriber, sub] of [...this.#eventSubscribers.entries()]) {
+        if (subscriber.destroyed || !subscriber.writable) {
+          this.#eventSubscribers.delete(subscriber);
+          continue;
+        }
+        const decision = this.#eventAccess(sub, event);
+        if (decision === "revoked") {
+          this.#eventSubscribers.delete(subscriber);
+          continue;
+        }
+        if (decision === "allow") {
+          this.#send(subscriber, { type: "event", event });
+        }
+      }
+    });
+  }
+
+  static async start(options: DaemonServerOptions): Promise<DaemonServer> {
+    if (options.openFactory === undefined && options.factory === undefined) {
+      throw new Error("DaemonServer.start requires either openFactory or factory.");
+    }
+    mkdirSync(options.dataDir, { recursive: true });
+    const paths = daemonPaths(options.dataDir, options.socketPath);
+
+    // Acquire exclusive ownership BEFORE opening any store or pi-durable harness.
+    const lock = DaemonLock.acquire(paths.lockPath, paths.socketPath);
+    let openedFactory: Factory | null = null;
+    const closeHostOnShutdown = options.closeHostOnShutdown ?? options.openFactory !== undefined;
+
+    try {
+      const factory = options.openFactory !== undefined ? await options.openFactory({ dataDir: paths.dataDir, socketPath: paths.socketPath }) : options.factory!;
+      if (options.openFactory !== undefined) openedFactory = factory;
+      // Wait for startup reconciliation (worktrees, stops, swaps) BEFORE listening and accepting client writes.
+      await factory.engine.ready();
+
+      if (existsSync(paths.socketPath)) {
+        try {
+          unlinkSync(paths.socketPath);
+        } catch {
+          // Ignore if already unlinked.
+        }
+      }
+
+      const humanToken = options.humanToken ?? randomBytes(32).toString("hex");
+      // Scrub any human token from the daemon's own process.env so child processes cannot inherit it.
+      delete process.env.PI_FACTORY_HUMAN_TOKEN;
+      const server = createServer();
+      const daemon = new DaemonServer(paths, lock, server, factory, humanToken, closeHostOnShutdown);
+      server.on("connection", (socket) => daemon.#handleConnection(socket));
+
+      await new Promise<void>((resolve, reject) => {
+        const onError = (error: Error) => {
+          server.off("listening", onListening);
+          reject(error);
+        };
+        const onListening = () => {
+          server.off("error", onError);
+          resolve();
+        };
+        server.once("error", onError);
+        server.once("listening", onListening);
+        server.listen(paths.socketPath);
+      });
+
+      chmodSync(paths.socketPath, 0o600);
+      writeAtomicSecret(paths.humanTokenPath, humanToken);
+      writeAtomicSecret(paths.pidPath, String(process.pid));
+      return daemon;
+    } catch (error) {
+      if (openedFactory !== null) {
+        try {
+          await openedFactory.host.close();
+        } catch {
+          // Ignore cleanup errors on failed startup.
+        }
+      }
+      lock.release();
+      throw error;
+    }
+  }
+
+  get socketPath(): string {
+    return this.paths.socketPath;
+  }
+
+  status(): DaemonStatus {
+    const activeTasks = this.factory.engine.tasks().filter((t) => t.phase !== "done" && t.phase !== "cancelled").length;
+    return {
+      pid: process.pid,
+      socketPath: this.paths.socketPath,
+      startedAt: this.startedAt,
+      activeTasks,
+    };
+  }
+
+  #handleConnection(socket: Socket): void {
+    this.#sockets.add(socket);
+    socket.setEncoding("utf8");
+    let buffer = "";
+
+    socket.on("data", (chunk: string) => {
+      buffer += chunk;
+      for (;;) {
+        const newline = buffer.indexOf("\n");
+        if (newline === -1) break;
+        const line = buffer.slice(0, newline).trim();
+        buffer = buffer.slice(newline + 1);
+        if (line === "") continue;
+        void this.#handleLine(socket, line);
+      }
+    });
+
+    socket.on("close", () => {
+      this.#sockets.delete(socket);
+      this.#eventSubscribers.delete(socket);
+    });
+    socket.on("error", () => {
+      this.#sockets.delete(socket);
+      this.#eventSubscribers.delete(socket);
+    });
+  }
+
+  /** Check whether a subscriber is still authorized and scoped to receive `event`. */
+  #eventAccess(sub: EventSubscription, event: FactoryEvent): "allow" | "skip" | "revoked" {
+    if (sub.kind === "human") return "allow";
+    const verified = this.factory.engine.verifyToken(sub.token);
+    if (verified === null || verified.threadId !== sub.threadId) return "revoked";
+    return this.factory.engine.canReceiveEvent(sub.threadId, event.taskKey) ? "allow" : "skip";
+  }
+
+  /** Authenticate every request server-side once. Tokenless connections never receive human authority. */
+  #resolveAuth(request: { token?: string; claimedThreadId?: string }): ResolvedAuth {
+    if (request.token === undefined || request.token.trim() === "") {
+      throw new Forbidden("Authentication required: provide a valid human or thread bearer token.");
+    }
+    if (constantTimeEquals(request.token, this.humanToken)) {
+      return { actor: null, role: "human" };
+    }
+    const verified = this.factory.engine.verifyToken(request.token);
+    if (verified === null) {
+      throw new Forbidden("Invalid or revoked bearer token.");
+    }
+    return { actor: { threadId: verified.threadId, vouched: true }, role: verified.role, token: request.token };
+  }
+
+  async #handleLine(socket: Socket, line: string): Promise<void> {
+    let request: DaemonRequest;
+    try {
+      request = JSON.parse(line) as DaemonRequest;
+    } catch {
+      this.#send(socket, { id: "unknown", ok: false, error: "Malformed JSON request.", code: "FACTORY_ERROR" });
+      return;
+    }
+
+    try {
+      const response = await this.#dispatch(socket, request);
+      this.#send(socket, response);
+      if (request.method === "shutdown") {
+        setImmediate(() => void this.close());
+      }
+    } catch (error) {
+      if (error instanceof Forbidden) {
+        this.#send(socket, { id: request.id, ok: false, error: error.message, code: "FORBIDDEN" });
+      } else if (error instanceof FactoryError) {
+        this.#send(socket, { id: request.id, ok: false, error: error.message, code: "FACTORY_ERROR" });
+      } else {
+        this.#send(socket, { id: request.id, ok: false, error: error instanceof Error ? error.message : String(error), code: "INTERNAL" });
+      }
+    }
+  }
+
+  async #dispatch(socket: Socket, request: DaemonRequest): Promise<DaemonResponse> {
+    switch (request.method) {
+      case "ping":
+        return { id: request.id, ok: true, result: { pong: true, pid: process.pid } };
+      case "status": {
+        this.#resolveAuth(request);
+        return { id: request.id, ok: true, result: this.status() };
+      }
+      case "whoami": {
+        const auth = this.#resolveAuth(request);
+        if (auth.actor === null) {
+          const identity: DaemonIdentity = { kind: "human", role: "human", ownTaskKeys: [], ownProjectIds: [] };
+          return { id: request.id, ok: true, result: identity };
+        }
+        const owned = this.factory.engine.ownedScope(auth.actor.threadId);
+        const eventScope = this.factory.engine.eventScope(auth.actor.threadId);
+        const identity: DaemonIdentity = {
+          kind: "thread",
+          role: auth.role,
+          threadId: auth.actor.threadId,
+          ownTaskKeys: owned.taskKeys,
+          ownProjectIds: owned.projectIds,
+          scopedTaskKeys: eventScope.taskKeys,
+          scopedProjectIds: eventScope.projectIds,
+        };
+        return { id: request.id, ok: true, result: identity };
+      }
+      case "card_owner": {
+        this.#resolveAuth(request);
+        return { id: request.id, ok: true, result: { taskKey: this.factory.engine.cardTaskKey(request.cardId) } };
+      }
+      case "subscribe_events": {
+        const auth = this.#resolveAuth(request);
+        const sub: EventSubscription =
+          auth.actor === null
+            ? { kind: "human" }
+            : { kind: "thread", threadId: auth.actor.threadId, token: auth.token };
+        this.#eventSubscribers.set(socket, sub);
+        const recent = this.#recentEvents.filter((event) => this.#eventAccess(sub, event) === "allow");
+        return { id: request.id, ok: true, result: { subscribed: true, recent } };
+      }
+      case "shutdown": {
+        const { actor } = this.#resolveAuth(request);
+        if (actor !== null) throw new Forbidden("Only the person can shut down pi-factoryd.");
+        return { id: request.id, ok: true, result: { shuttingDown: true } };
+      }
+      case "add_project": {
+        const { actor } = this.#resolveAuth(request);
+        if (actor !== null) throw new Forbidden("Only the person can add a project.");
+        const project = this.factory.engine.addProject(request.input);
+        return { id: request.id, ok: true, result: project };
+      }
+      case "command": {
+        const { actor } = this.#resolveAuth(request);
+        const result = await runCommandLine(this.factory.commands, request.line, actor);
+        if (!result.ok) {
+          return { id: request.id, ok: false, error: result.text, code: "FACTORY_ERROR" };
+        }
+        return { id: request.id, ok: true, result: result.text, text: result.text };
+      }
+      case "op": {
+        const { actor } = this.#resolveAuth(request);
+        const op = this.#opsByName.get(request.name);
+        if (op === undefined) {
+          throw new FactoryError(`Unknown operation "${request.name}".`);
+        }
+        const parsed = parseOperationInput(op, request.input);
+        if (!parsed.ok) {
+          throw new FactoryError(parsed.error);
+        }
+        const value = await op.execute(parsed.data as never, actor, this.factory);
+        return { id: request.id, ok: true, result: value, text: op.format(value) };
+      }
+      default: {
+        const raw = request as { id?: string; method?: string };
+        return {
+          id: raw.id ?? "unknown",
+          ok: false,
+          error: `Unsupported daemon method "${String(raw.method)}". Restart pi-factoryd with "pi-factory stop".`,
+          code: "FACTORY_ERROR",
+        };
+      }
+    }
+  }
+
+  #send(socket: Socket, frame: DaemonServerFrame): void {
+    if (!socket.destroyed && socket.writable) {
+      socket.write(encodeFrame(frame));
+    }
+  }
+
+  async close(): Promise<void> {
+    if (this.#closed) return;
+    this.#closed = true;
+    this.#unsubscribeEvents();
+    this.#eventSubscribers.clear();
+    try {
+      for (const socket of this.#sockets) {
+        socket.destroy();
+      }
+      this.#sockets.clear();
+      await new Promise<void>((resolve) => this.server.close(() => resolve()));
+      for (const file of [this.paths.socketPath, this.paths.pidPath, this.paths.humanTokenPath]) {
+        try {
+          if (existsSync(file)) unlinkSync(file);
+        } catch {
+          // Ignore cleanup errors on shutdown.
+        }
+      }
+      if (this.closeHostOnShutdown) {
+        await this.factory.host.close();
+      }
+    } finally {
+      // Release the exclusive lock only AFTER host.close() has settled.
+      this.lock.release();
+    }
+  }
+}

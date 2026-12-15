@@ -1,0 +1,216 @@
+# pi-factory
+
+`pi-factory` is a self-contained Pi coding agent extension. It runs Factory tasks, isolated `git worktree` checkouts, automated gates, cross-family reviews, and role swaps on top of `@earendil-works/pi-coding-agent` and `@earendil-works/pi-durable`.
+
+## Installation
+
+Install `pi-factory` from npm with Pi's `npm:` prefix so Pi discovers the extension from `package.json` (`pi.extensions`):
+
+```bash
+pi install npm:pi-factory
+```
+
+To install from a local checkout:
+
+```bash
+cd /path/to/pi-factory
+npm ci
+npm run build
+pi install .
+```
+
+You can also pass the checkout path from another directory: `pi install /path/to/pi-factory`.
+
+`pi-factory` requires Node.js `>=22.0.0`.
+
+## Quick start (project setup)
+
+Before creating your first task on a fresh daemon, register a local Git repository as a Factory project.
+
+If you installed from npm, run the CLI with `npx` (or run `npm install -g pi-factory` to put `pi-factory` on `PATH`):
+
+```bash
+npx pi-factory add-project myproj /path/to/your/repo MY
+```
+
+If you installed from a local checkout, run the compiled CLI entry point (or run `npm link` to put `pi-factory` on `PATH`):
+
+```bash
+node ./dist/src/daemon/cli.js add-project myproj /path/to/your/repo MY
+```
+
+Then create a task inside Pi (or via the CLI):
+
+```text
+/factory create-task myproj "Add health endpoint" --brief "Add GET /health returning 200 OK." --proof "GET /health returns 200."
+```
+
+## Architecture
+
+`pi-factory` isolates runtime imports behind two adapter directories so the core engine and store stay independent:
+
+- `src/host/` — The host boundary. `types.ts` defines `FactoryHost` with no Pi imports. `pi-durable.ts` runs durable conversations in SQLite (`pi.agent`, `pi.inbox`, `pi.live`, `pi.usage`). `git.ts` manages local `git worktree` checkouts, check commands, and local merges. `sandbox.ts` enforces OS-level shell sandboxing (`sandbox-exec`, failing closed when unavailable). `plugin-host.ts` composes them as `PiPluginHost`.
+- `src/store/` — Append-only SQLite `MIGRATIONS` and synchronous store transactions. The database enforces task phase transitions (`MIGRATIONS[3]`) and one running gate run per task (`MIGRATIONS[6]`).
+- `src/engine/` — Task lifecycle, gate runner, cross-family review (`modelFamily`), self-judging rules (`refuseOwn`, `refuseLoosening`), decision cards, role swaps (`swap-thread`), and local merges.
+- `src/operations/` — The single operations registry (`src/operations/index.ts` and `src/operations/registry.ts`). One definition generates durable agent tools, Pi extension tools (`pi.registerTool`), and `/factory` slash commands (`pi.registerCommand`).
+- `src/daemon/` — Local Unix-socket daemon (`pi-factoryd`) with live event streaming (`subscribe_events`) and standalone CLI (`pi-factory`). Tasks survive terminal closes, and multiple Pi sessions share one Factory state.
+- `src/extension/` — The Pi extension entry point (`src/extension/index.ts`). It registers role-scoped tools and `/factory` commands, enforces `pi.on("tool_call")` sandboxing, delivers live watch notices through `pi.sendMessage()`, persists active-branch UI state through `pi.appendEntry()`, and renders interactive `pi-tui` views.
+
+## Configuration
+
+`pi-factory` works with zero configuration by default. You can customize its behavior with environment variables:
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `PI_FACTORY_DATA_DIR` | OS data dir (`~/.pi-factory`) | Directory for SQLite databases, daemon lock, socket, and `factoryd.token`. |
+| `PI_FACTORY_SOCKET` | `<dataDir>/factoryd.sock` | Unix socket path for `pi-factoryd`. |
+| `PI_FACTORY_ROLE` | `human` | Active session role for tool visibility and `tool_call` sandboxing (`human`, `worker`, `reviewer`, `delegate`). |
+| `PI_FACTORY_TOKEN` | _(empty)_ | Per-thread bearer token required for `worker`, `reviewer`, and `delegate` sessions. Thread sessions never fall back to `factoryd.token`. |
+| `PI_FACTORY_PROTECTED_PATHS` | _(empty)_ | Comma-separated relative path prefixes (for example `.github/**,migrations/`) blocked from writes and edits on resolved paths and in shell subprocesses. |
+| `PI_FACTORY_WATCH_TRIGGER_TURN` | `false` | Set to `1` or `true` so watch notices delivered by `pi.sendMessage()` trigger a model turn in a delegate session. |
+
+### In-harness `tool_call` sandboxing
+
+The extension hooks `pi.on("tool_call", ...)` to block unsafe actions before a tool executes:
+
+- **Vouched identity for thread sessions**: `worker`, `reviewer`, and `delegate` sessions require a valid `PI_FACTORY_TOKEN` matching their configured role via the daemon (`whoami`) and never fall back to the local human credential (`factoryd.token`). If daemon recovery rotates a delegate's credential, restart the Pi session with the fresh `PI_FACTORY_TOKEN`.
+- **Read-only reviewers (`PI_FACTORY_ROLE=reviewer`)**: Blocks `write`, `edit`, and all `factory_*` tools except `factory_get_task` and `factory_review`. Wraps `bash` execution in the OS kernel read-only sandbox (`sandbox-exec` with `(deny file-write*)`), failing closed when an OS sandbox is unavailable.
+- **Protected directories and paths**: Resolves symlinks on targets and parent directories before checking `PI_FACTORY_DATA_DIR` and `PI_FACTORY_PROTECTED_PATHS`, and enforces the same policy on `bash` subprocesses via the OS kernel sandbox (failing closed when unavailable).
+- **Self-judging and gate-loosening blocks (`PI_FACTORY_ROLE=worker`)**: Uses the vouched thread's owned tasks and projects to block `factory_review`, `factory_decide` on own-task cards, `factory_cancel` on own tasks, `factory_set_check` on own projects, and `factory_set_pipeline` changes that loosen an owned task's gate (using the same `loosens()` check as `Engine.setPipeline`).
+
+## `/factory` commands
+
+Every command below is generated from `src/operations/index.ts`. Run `/factory help` inside Pi to see live usage.
+
+### Registry commands
+
+- `/factory create-task <project> <title> [--brief <value>] [--proof <value>] [--pipeline <value>] [--pipeline-id <value>] [--parent-key <value>] [--scope <value>] [--exclusive <value>]` — Create a task in a project; it starts when a slot is free.
+- `/factory list-tasks [--project <value>] [--phase <value>]` — List tasks, optionally of one project or phase.
+- `/factory get-task <key>` — Show a task: its stage, gate runs, cards and threads.
+- `/factory cards [--task <value>] [--status <value>]` — List cards, optionally of one task.
+- `/factory decide <card> <option> [--note <value>]` — Answer a card with one of its options.
+- `/factory cancel <key>` — Cancel a task; its worktree stays.
+- `/factory set-pipeline <key> [--pipeline <value>]` — Replace a task's pipeline while it is queued or building.
+- `/factory set-check <project> <name> [--command <value>]` — Set or remove a project check command.
+- `/factory swap-thread [--thread <value>] [--task <value>] [--role <value>] [--project <value>] [--slice <value>] [--provider <value>] [--model <value>] [--reason <value>] [--request-id <value>]` — Swap an active worker, respondent, orchestrator, delegate, or lead thread onto another model.
+- `/factory repair` — Reconcile missing worktrees, pending stops, swaps, and held threads on a running daemon.
+- `/factory pipelines` — List built-in presets and saved pipelines, and which projects default to each.
+- `/factory pipeline <id> [--project <value>] [--full <value>]` — Show a pipeline by id, or the default pipeline of a project.
+- `/factory save-pipeline <pipeline>` — Save or update a named pipeline in SQLite; running tasks keep theirs.
+- `/factory remove-pipeline <id>` — Remove a saved pipeline; projects using it fall back to default.
+- `/factory use-pipeline <project> <pipeline-id>` — Assign a built-in or saved pipeline as a project's default.
+- `/factory base-branch <project> <branch> [--clear <value>]` — Show or set a project's base branch; `--clear` restores the repo default.
+- `/factory limit <project> <count>` — Show or set max concurrent in-flight tasks for a project; `"none"` removes the limit.
+- `/factory role-agents <project> <role> [--provider <value>] [--model <value>] [--reasoning <value>] [--permission <value>] [--clear <value>]` — Show, set, or clear per-role provider/model/permission overrides for a project.
+- `/factory key-prefix <project> <prefix>` — Show or set a project's task key prefix (2 to 6 letters) for new tasks.
+- `/factory protected-paths <project> [--add <value>] [--remove <value>] [--clear <value>]` — Show, add, remove, or clear a project's protected path globs.
+- `/factory shared-paths <project> [--globs <value>] [--clear <value>]` — Show, replace, or clear a project's shared path globs (exempt from overlap blocking).
+- `/factory overlap-policy <project> <policy>` — Show or set a project's overlap policy (`"run"` or `"wait"`).
+- `/factory providers` — List the model providers and their models.
+- `/factory help` — Print all available `/factory` commands.
+
+### Interactive `pi-tui` views
+
+The Pi extension adds interactive views on top of the registry commands:
+
+- `/factory board` (aliases: `/factory ui`, `/factory dashboard`) — Open the interactive task board overlay (`ctx.ui.custom()`) with viewport scrolling.
+  - `j` / `k` or arrow keys: Move selection (scrolls automatically to keep the selected task visible).
+  - `1` / `2` / `3` / `4` or `Tab`: Filter tasks (`active`, `queued`, `done`, `all`).
+  - `Enter`: Toggle task details (stage, gate runs, open cards, recent events).
+  - `J` / `K`, `[` / `]`, or `PageDown` / `PageUp`: Scroll through all detail lines when details are open.
+  - `c`: Open the card answer modal for the selected task.
+  - `s`: Open the `swap-thread` model picker for the selected task.
+  - `r`: Refresh tasks and cards.
+  - `q` or `Esc`: Close the overlay.
+- `/factory answer [card-id]` — Open a `ctx.ui.select()` modal to pick and answer an open decision card (press `Esc` on any prompt, including the optional note, to cancel without answering).
+- `/factory swap [task-key]` — Open a `ctx.ui.select()` picker to swap an active task onto another provider and model.
+
+The extension maintains a persistent status footer (`ctx.ui.setStatus`) that updates live from daemon events, persists active-branch UI state through `pi.appendEntry()`, and delivers watch notices and open cards into active sessions through `pi.sendMessage()`.
+
+## Agent tools
+
+The single operations registry generates all `factory_*` agent tools. Role rules control which session receives each tool:
+
+| Tool | Roles | Purpose |
+| --- | --- | --- |
+| `factory_create_task` | `any` | Create a Factory task. |
+| `factory_list_tasks` | `any` | List Factory tasks with their phase. |
+| `factory_get_task` | `any`, `reviewer` | Inspect a task, its gate runs, cards, and threads. |
+| `factory_submit` | `worker` | Submit stage work and criterion evidence to the gate. |
+| `factory_ask` | `worker` | Open a decision card with 2 to 4 options. |
+| `factory_review` | `reviewer` | Record a `pass` or `fail` independent review. |
+| `factory_cards` | `any` | List decision cards. |
+| `factory_decide` | `any` | Answer a decision card. |
+| `factory_cancel` | `any` | Cancel a task that has not merged. |
+| `factory_set_pipeline` | `any` | Replace a task's pipeline while queued or building. |
+| `factory_set_check` | `any` | Set or remove a project check command. |
+| `factory_swap_thread` | `any` | Swap an active Factory thread onto another model. |
+| `factory_repair` | `any` | Reconcile worktrees, pending stops, swaps, and held threads. |
+| `factory_pipelines` | `any` | List built-in presets and saved pipelines. |
+| `factory_pipeline` | `any` | Show a pipeline by ID or a project's default pipeline. |
+| `factory_save_pipeline` | `any` | Save or update a named pipeline in SQLite. |
+| `factory_remove_pipeline` | `any` | Remove a saved pipeline. |
+| `factory_use_pipeline` | `any` | Assign a built-in or saved pipeline as a project's default. |
+| `factory_base_branch` | `any` | Show or set a project's base branch. |
+| `factory_limit` | `any` | Show or set max concurrent in-flight tasks for a project. |
+| `factory_role_agents` | `any` | Show, set, or clear per-role provider/model/permission overrides. |
+| `factory_key_prefix` | `any` | Show or set a project's task key prefix. |
+| `factory_protected_paths` | `any` | Show, add, remove, or clear a project's protected path globs. |
+| `factory_shared_paths` | `any` | Show, replace, or clear a project's shared path globs. |
+| `factory_overlap_policy` | `any` | Show or set a project's overlap policy (`run` or `wait`). |
+| `factory_providers` | `any` | List available model providers and models. |
+
+## `swap-thread` examples
+
+Swap an active task's worker onto another model by task key:
+
+```text
+/factory swap-thread --task PIF-1 --provider openai --model gpt-5.4 --reason "Switch to a second model family after two failed rounds"
+```
+
+Swap by explicit thread ID with role disambiguation and an idempotency key:
+
+```text
+/factory swap-thread --thread 42 --role respondent --provider anthropic --model claude-sonnet-4-6 --reason "Primary reviewer provider hit rate limit" --request-id swap-42-1
+```
+
+Or open the interactive picker inside Pi:
+
+```text
+/factory swap PIF-1
+```
+
+## Daemon management
+
+`pi-factory` starts `pi-factoryd` automatically when you run a tool, a `/factory` command, or the standalone CLI. With `npx` (npm install), `node ./dist/src/daemon/cli.js` (local checkout), or `pi-factory` on `PATH`:
+
+```bash
+npx pi-factory add-project myproj /path/to/repo MY
+npx pi-factory list-tasks
+npx pi-factory get-task MY-1
+npx pi-factory repair
+npx pi-factory stop
+```
+
+To run the daemon explicitly with a custom data directory or socket:
+
+```bash
+npx pi-factoryd --data-dir ~/.pi-factory --socket ~/.pi-factory/factoryd.sock
+```
+
+To stop a running daemon from the CLI (or programmatically via `DaemonClient.shutdown()`):
+
+```bash
+npx pi-factory stop
+# Or from a local checkout:
+node ./dist/src/daemon/cli.js stop
+```
+
+`pi-factoryd` holds an exclusive lock (`factoryd.lock`), writes a local human bearer token (`factoryd.token`, mode `0600`), streams live events to subscribed Pi sessions, and waits for startup reconciliation before accepting client requests.
+
+## Troubleshooting
+
+- **Daemon connection closed or stale socket**: Run `/factory repair` or any `/factory` command again. The extension automatically reconnects and restarts `pi-factoryd` if the previous process exited.
+- **Missing or broken worktree after a crash**: Run `/factory repair` to reconcile missing worktrees and release held conversations once their checkouts are usable.
+- **Tool call blocked by sandbox or rotated delegate credential**: Check `PI_FACTORY_ROLE`, `PI_FACTORY_TOKEN`, and `PI_FACTORY_PROTECTED_PATHS`. `worker`, `reviewer`, and `delegate` sessions require a vouched `PI_FACTORY_TOKEN` matching their role and never fall back to `factoryd.token`. If `pi-factoryd` restarts and rotates a delegate's token, exit and restart the Pi session with the fresh `PI_FACTORY_TOKEN`. Reviewers run read-only under the OS shell sandbox (failing closed if unavailable), workers cannot self-judge or loosen their own task's gate, and no session can read `factoryd.token` inside `PI_FACTORY_DATA_DIR`.
+- **Interactive overlay unavailable**: `/factory board`, `/factory answer`, and `/factory swap` require an interactive Pi TUI session (`ctx.hasUI === true`). In headless or print mode, use `/factory list-tasks`, `/factory cards`, `/factory decide`, and `/factory swap-thread`.
