@@ -409,11 +409,18 @@ interface OptimisticEcho {
   seenUserMessageIds: ReadonlySet<string>;
 }
 
+export interface ActiveCardBanner {
+  taskKey: string;
+  question: string;
+  options: string[];
+}
+
 export interface LiveThreadConsoleRenderOptions {
   focused: boolean;
   zoomed: boolean;
   taskPaused?: boolean;
   openCardCount?: number;
+  activeCard?: ActiveCardBanner | null;
 }
 
 /**
@@ -813,11 +820,13 @@ export class LiveThreadConsole {
       return { type: "toggle-zoom" };
     }
     if (matchesKey(data, "c")) {
-      if (this.#loading || this.#snapshot === null) {
+      const taskKey =
+        this.#snapshot !== null ? this.#effectiveMeta(this.#snapshot).taskKey : (this.#binding?.taskKey ?? null);
+      if (taskKey === null && this.#loading) {
         this.setStatus("Wait for thread to finish loading.", "info");
         return { type: "none" };
       }
-      return { type: "answer-card", taskKey: this.#effectiveMeta(this.#snapshot).taskKey };
+      return { type: "answer-card", taskKey };
     }
     if (matchesKey(data, "s")) {
       if (this.#loading || this.#snapshot === null) {
@@ -834,11 +843,13 @@ export class LiveThreadConsole {
       };
     }
     if (matchesKey(data, "p")) {
-      if (this.#loading || this.#snapshot === null) {
+      const taskKey =
+        this.#snapshot !== null ? this.#effectiveMeta(this.#snapshot).taskKey : (this.#binding?.taskKey ?? null);
+      if (taskKey === null && this.#loading) {
         this.setStatus("Wait for thread to finish loading.", "info");
         return { type: "none" };
       }
-      return { type: "toggle-pause", taskKey: this.#effectiveMeta(this.#snapshot).taskKey };
+      return { type: "toggle-pause", taskKey };
     }
     if (matchesKey(data, "j") || matchesKey(data, Key.down)) {
       this.#scrollOffset = Math.min(this.#maxScroll, this.#scrollOffset + 1);
@@ -1059,7 +1070,24 @@ export class LiveThreadConsole {
 
     const headerLines: string[] = [frame.buildTopBorder(safeWidth, titlePlain, badge)];
 
+    const pushActiveCardBanner = () => {
+      if (!options.activeCard || safeHeight < 6) return;
+      const cardHeader = `! Needs you (${sanitizeInline(options.activeCard.taskKey)}): ${sanitizeInline(options.activeCard.question)}`;
+      const wrappedCard = wrapPlainLines(cardHeader, innerWidth, "");
+      for (const cLine of wrappedCard.slice(0, 2)) {
+        headerLines.push(frame.buildBoxRow(theme.bold(theme.fg("warning", cLine)), safeWidth, SELECTED_BG));
+      }
+      if (options.activeCard.options.length > 0 && safeHeight >= 10) {
+        const optLine = options.activeCard.options.map((o) => `[${sanitizeInline(o)}]`).join(" ");
+        headerLines.push(frame.buildBoxRow(theme.fg("accent", truncateLine(`  ${optLine}`, innerWidth)), safeWidth, SELECTED_BG));
+      }
+    };
+
     if (current === null) {
+      pushActiveCardBanner();
+      if (options.activeCard && safeHeight >= 7) {
+        headerLines.push(frame.buildDivider(safeWidth));
+      }
       const msg = this.#loading
         ? "Loading live thread transcript..."
         : this.#statusMessage !== ""
@@ -1070,7 +1098,7 @@ export class LiveThreadConsole {
         headerLines.push(frame.buildBoxRow("", safeWidth));
       }
       headerLines.push(frame.buildBottomBorder(safeWidth));
-      return headerLines;
+      return headerLines.slice(0, safeHeight);
     }
 
     if (safeHeight >= 5) {
@@ -1090,6 +1118,7 @@ export class LiveThreadConsole {
       }
       headerLines.push(frame.buildBoxRow(theme.fg("muted", truncateLine(metaParts.join(" · "), innerWidth)), safeWidth));
     }
+    pushActiveCardBanner();
     if (safeHeight >= 7) {
       headerLines.push(frame.buildDivider(safeWidth));
     }

@@ -1000,27 +1000,32 @@ describe("full-viewport 3-pane BB-style Factory workspace", () => {
             (r: any) => (result = r),
           );
 
-          // Open Work tab, expand details (`Enter`), move down to PIF-18 (beyond 24-row viewport)
+          // Open Work tab, move down to PIF-18 (beyond 24-row viewport), then open Ticket View (`Enter`)
           comp.handleInput("2");
-          comp.handleInput("\r");
           for (let i = 0; i < 17; i += 1) comp.handleInput("j");
           await Promise.resolve();
           await Promise.resolve();
-          const workPlain = comp.render(140).map((l: string) => stripTerminalSequences(l)).join("\n");
-          // Both PIF-18 row AND pinned Details section are visible!
-          expect(workPlain).toContain("PIF-18");
-          expect(workPlain).toContain("Details: PIF-18");
+          const workListPlain = comp.render(140).map((l: string) => stripTerminalSequences(l)).join("\n");
+          expect(workListPlain).toContain("PIF-18");
           // Thread console cleared because PIF-18 has no thread!
-          expect(workPlain).toContain("Select a task or agent thread");
+          expect(workListPlain).toContain("Select a task or agent thread");
 
-          // Select PIF-2 from Sidebar -> syncs Work highlight & details to PIF-2
+          // Enter opens full BB-style Ticket View for PIF-18
+          comp.handleInput("\r");
+          await Promise.resolve();
+          await Promise.resolve();
+          const ticketPlain = comp.render(140).map((l: string) => stripTerminalSequences(l)).join("\n");
+          expect(ticketPlain).toContain("PIF-18 — Task number 18");
+          expect(ticketPlain).toContain("← Back to Work");
+
+          // Select PIF-2 from Sidebar -> syncs Ticket View to PIF-2
           comp.handleInput("h"); // focus sidebar
           comp.handleInput("j"); // PIF-1
           comp.handleInput("j"); // PIF-2
           await Promise.resolve();
           await Promise.resolve();
           const syncedPlain = comp.render(140).map((l: string) => stripTerminalSequences(l)).join("\n");
-          expect(syncedPlain).toContain("Details: PIF-2");
+          expect(syncedPlain).toContain("PIF-2 — Task number 2");
 
           comp.handleInput("q");
           return result;
@@ -1793,5 +1798,689 @@ describe("full-viewport 3-pane BB-style Factory workspace", () => {
       await h2.close();
       removeDir(h2.root);
     }
+  });
+
+  it("opens full scrollable BB-style Ticket View from Sidebar, Work, and Today Running now with all sections, link jumping, Esc/Backspace return, and responsive widths", async () => {
+    const parentGoal = makeTask({
+      key: "PIF-10",
+      seq: 10,
+      title: "Goal: Complete Factory TUI UX",
+      brief: "Ship a cohesive BB-style TUI experience.",
+      phase: "building",
+      worker_thread_id: "100",
+    });
+    const depTask = makeTask({
+      key: "PIF-11",
+      seq: 11,
+      title: "Stabilize framing helpers",
+      brief: "Keep ANSI width truncation exact.",
+      phase: "done",
+      worker_thread_id: null,
+    });
+    const childTask = makeTask({
+      key: "PIF-17",
+      seq: 17,
+      parent_key: "PIF-16",
+      title: "Polish keyboard shortcuts",
+      brief: "Audit all keyboard shortcuts across narrow and wide layouts.",
+      phase: "queued",
+      worker_thread_id: null,
+    });
+    const richTask = makeTask({
+      key: "PIF-16",
+      seq: 16,
+      parent_key: "PIF-10",
+      title: "UX pass: Ticket View and Needs-you jump",
+      request: "Make Enter on tasks show a full BB-style ticket view with all sections.",
+      brief:
+        "Implement a scrollable Ticket View in the Center Pane that wraps long prose cleanly and keeps Sidebar and Thread Console live on wide terminals.",
+      proofs_json: JSON.stringify([
+        "Bare /factory opens the dashboard directly.",
+        "Ticket View shows header, request, brief, proofs, gate runs, links, cards, threads, and events.",
+      ]),
+      evidence_json: JSON.stringify([
+        { criterion: 1, evidence: "test/extension.test.ts passes cleanly" },
+      ]),
+      depends_on_json: JSON.stringify(["PIF-11"]),
+      pipeline_id: "standard-review",
+      pipeline_json: JSON.stringify({
+        label: "Build, check, and cross-family review",
+        stages: [
+          { id: "shape", label: "Shape", role: "orchestrator", gate: [] },
+          { id: "build", label: "Build", role: "worker", gate: [] },
+          { id: "verify", label: "Verify", role: "reviewer", gate: [] },
+        ],
+      }),
+      stage_index: 1,
+      round: 2,
+      priority: 5,
+      paused: 1,
+      phase: "building",
+      branch: "bb/pif-16",
+      base_branch: "main",
+      worker_thread_id: "10",
+    });
+    const runningTask = makeTask({
+      key: "PIF-18",
+      seq: 18,
+      title: "Active running task in Today",
+      brief: "Verify Enter on Today Running now opens Ticket View.",
+      phase: "building",
+      paused: 0,
+      worker_thread_id: "10",
+    });
+
+    const openCard = makeCard({
+      id: "card-16",
+      task_key: "PIF-16",
+      question: "Approve Ticket View scroll keys?",
+      holder_kind: "human",
+      hand_up_reason: "Escalated from delegate for UX confirmation",
+      person_only: 1,
+    });
+
+    const allTasks = [parentGoal, depTask, richTask, childTask, runningTask];
+    const richDetail: TaskDetail = {
+      ...makeDetail(richTask, [openCard]),
+      pipeline: {
+        id: "standard-review",
+        label: "Build, check, and cross-family review",
+        stages: [
+          { id: "shape", label: "Shape", role: "orchestrator", gate: [] },
+          { id: "build", label: "Build", role: "worker", gate: [] },
+          { id: "verify", label: "Verify", role: "reviewer", gate: [] },
+        ],
+      } as unknown as TaskDetail["pipeline"],
+      stage: { id: "build", label: "Build", role: "worker", gate: [] } as unknown as TaskDetail["stage"],
+      children: [childTask],
+      runs: [
+        {
+          id: 7,
+          task_key: "PIF-16",
+          stage_index: 1,
+          round: 2,
+          commit_sha: "deadbeef1234",
+          status: "failed",
+          item_index: 2,
+          waiting_thread_id: null,
+          waiting_card_id: null,
+          submitter_model_json: null,
+          created_at: 1_700_000_100_000,
+          ended_at: 1_700_000_200_000,
+          results: [
+            {
+              id: 1,
+              run_id: 7,
+              item_id: "checks-1",
+              kind: "check",
+              outcome: "pass",
+              respondent: "host",
+              output: "All 42 tests passed",
+              created_at: 1_700_000_150_000,
+            },
+            {
+              id: 2,
+              run_id: 7,
+              item_id: "review-1",
+              kind: "question",
+              outcome: "fail",
+              respondent: "reviewer-gpt",
+              output: "Needs wrapping on UUID threads",
+              created_at: 1_700_000_190_000,
+            },
+          ],
+        },
+      ],
+      threads: [
+        {
+          task_key: "PIF-16",
+          thread_id: "10",
+          kind: "worker",
+          stage_index: 1,
+          retired: 0,
+          created_at: 1_700_000_000_000,
+          status: { threadId: "10", state: "active", queued: 0, activeTools: [], lastFailure: null },
+          usage: { totalTokens: 2450, cost: 0.02, byModel: {} },
+        },
+        {
+          task_key: "PIF-16",
+          thread_id: "0194f3a8-7b2c-7d1e-9a4b-1234567890ab",
+          kind: "reviewer",
+          stage_index: 1,
+          retired: 0,
+          created_at: 1_700_000_050_000,
+          status: {
+            threadId: "0194f3a8-7b2c-7d1e-9a4b-1234567890ab",
+            state: "idle",
+            queued: 0,
+            activeTools: [],
+            lastFailure: null,
+          },
+          usage: { totalTokens: 800, cost: 0.01, byModel: {} },
+        },
+      ],
+    };
+
+    const { dataSource, decided } = makeWorkspaceDataSource({
+      listTasks: async () => allTasks,
+      listCards: async () => [openCard],
+      getTask: async (key) => (key === "PIF-16" ? richDetail : makeDetail(allTasks.find((t) => t.key === key) ?? richTask)),
+      recentEvents: (taskKey) =>
+        taskKey === "PIF-16"
+          ? [
+              {
+                taskKey: "PIF-16",
+                kind: "gate.passed",
+                body: "Round 2 checks and review passed",
+                at: fixedNow - 120_000,
+              },
+            ]
+          : [],
+    });
+
+    const flushTicks = async (count = 10) => {
+      for (let i = 0; i < count; i += 1) await Promise.resolve();
+    };
+
+    for (const [themeName, theme] of [
+      ["dark", makeDarkTheme()],
+      ["light", makeLightTheme()],
+    ] as const) {
+      let closedCount = 0;
+      const notifyResolvers: Array<() => void> = [];
+      const ctx = {
+        hasUI: true,
+        ui: {
+          notify: () => notifyResolvers.shift()?.(),
+          select: async (_title: string, opts: string[]) => opts[0],
+          input: async () => "Approved",
+          custom: async (factory: any) => {
+            let result: any;
+            const terminal = { rows: 38 };
+            const comp = await factory(
+              { terminal, requestRender: () => {} },
+              theme,
+              {},
+              (r: any) => {
+                closedCount += 1;
+                result = r;
+              },
+            );
+
+            // 1. Open Ticket View from Today -> Running now (`Enter` on PIF-18)
+            // Today items: [0]=card-16, [1]=delegate note, [2]=PIF-10, [3]=PIF-18
+            comp.handleInput("j"); // delegate note
+            comp.handleInput("j"); // PIF-10
+            comp.handleInput("j"); // PIF-18
+            comp.handleInput("\r");
+            await flushTicks();
+            const fromToday = comp.render(144).map((l: string) => stripTerminalSequences(l)).join("\n");
+            expect(fromToday).toContain("PIF-18 — Active running task in Today");
+            expect(fromToday).toContain("← Back to Today");
+            expect(closedCount).toBe(0);
+
+            // Esc returns to Today WITHOUT closing the dashboard!
+            comp.handleInput("\x1b");
+            expect(closedCount).toBe(0);
+            expect(comp.render(144).map((l: string) => stripTerminalSequences(l)).join("\n")).toContain("[1:Today]");
+
+            // 2. Open Ticket View for PIF-16 from Work tab (`2`, move from PIF-18 (2) -> PIF-10 (0) -> PIF-16 (1), `Enter`)
+            comp.handleInput("2");
+            comp.handleInput("j"); // wrap from PIF-18 (2) to PIF-10 (0)
+            comp.handleInput("j"); // PIF-16 (1)
+            comp.handleInput("\r");
+            await flushTicks();
+
+            // Verify real viewport dimensions at 144x38, 110x30, and 80x24
+            for (const [w, h] of [
+              [144, 38],
+              [110, 30],
+              [80, 24],
+            ] as const) {
+              terminal.rows = h;
+              const rendered: string[] = comp.render(w);
+              expect(rendered.length, `${themeName} ticket height ${w}x${h}`).toBe(h);
+              for (const line of rendered) {
+                expect(piVisibleWidth(line), `${themeName} ticket ${w}x${h}`).toBeLessThanOrEqual(w);
+              }
+            }
+            terminal.rows = 38;
+
+            // Collect full Ticket View content by scrolling down with PageDown / G
+            const topPlain = comp.render(144).map((l: string) => stripTerminalSequences(l)).join("\n");
+            comp.handleInput("G"); // jump to bottom
+            const bottomPlain = comp.render(144).map((l: string) => stripTerminalSequences(l)).join("\n");
+            const combinedTicket = `${topPlain}\n${bottomPlain}`;
+
+            // Header metadata (including pipeline.label!)
+            expect(combinedTicket).toContain("PIF-16 — UX pass: Ticket View and Needs-you jump");
+            expect(combinedTicket).toContain("Stage 2/3: Build (round 2)");
+            expect(combinedTicket).toContain("Build, check, and cross-family review");
+            expect(combinedTicket).toContain("standard-review");
+            expect(combinedTicket).toContain("Priority: 5");
+            expect(combinedTicket).toContain("[PAUSED]");
+            expect(combinedTicket).toContain("Branch: bb/pif-16");
+            // Request & Brief
+            expect(combinedTicket).toContain("Make Enter on tasks show a full BB-style ticket view");
+            expect(combinedTicket).toContain("Implement a scrollable Ticket View in the Center Pane");
+            // Acceptance Criteria: failed gate run must NOT falsely stamp ✕ onto criterion 1; shows ● submitted + raw evidence
+            expect(combinedTicket).toContain("Acceptance Criteria (2)");
+            expect(combinedTicket).toContain("1. ● Bare /factory opens the dashboard directly.");
+            expect(combinedTicket).not.toContain("1. ✕");
+            expect(combinedTicket).toContain("test/extension.test.ts passes cleanly");
+            // Pipeline & Gate Runs with check/review outcomes
+            expect(combinedTicket).toContain("Pipeline & Gate Runs");
+            expect(combinedTicket).toContain("Round 2 · failed · deadbee");
+            expect(combinedTicket).toContain("[check] checks-1");
+            expect(combinedTicket).toContain("[question] review-1");
+            // Goal & Dependencies
+            expect(combinedTicket).toContain("Goal & Dependencies (3)");
+            expect(combinedTicket).toContain("Parent:");
+            expect(combinedTicket).toContain("PIF-10");
+            expect(combinedTicket).toContain("Depends on:");
+            expect(combinedTicket).toContain("PIF-11");
+            expect(combinedTicket).toContain("Child:");
+            expect(combinedTicket).toContain("PIF-17");
+            // Open Cards with holder & escalation
+            expect(combinedTicket).toContain("Open Cards (1)");
+            expect(combinedTicket).toContain("Approve Ticket View scroll keys?");
+            expect(combinedTicket).toContain("Escalation: Escalated from delegate for UX confirmation");
+            // Threads & Recent Events (UUID-length thread ID wraps so status & tokens remain visible!)
+            expect(combinedTicket).toContain("Threads & Recent Events");
+            expect(combinedTicket).toContain("[worker] #10 (active)");
+            expect(combinedTicket).toContain("0194f3a8-7b2c-7d1e-9a4b-1234567890ab (idle)");
+            expect(combinedTicket).toContain("800");
+            expect(combinedTicket).toContain("tok");
+            expect(combinedTicket).toContain("gate.passed: Round 2 checks and review passed");
+
+            // Tab scrolls the selected Goal/Dependency link into view on a short 24-row viewport!
+            terminal.rows = 24;
+            comp.handleInput("g"); // scroll back to top (Goal & Dependencies is below row 24)
+            const topAt24 = comp.render(144).map((l: string) => stripTerminalSequences(l)).join("\n");
+            expect(topAt24).not.toContain("▸ Depends on:");
+            comp.handleInput("\t"); // selects PIF-11 and scrolls it into view!
+            const afterTab1 = comp.render(144).map((l: string) => stripTerminalSequences(l)).join("\n");
+            expect(afterTab1).toContain("▸ Depends on:");
+            expect(afterTab1).toContain("PIF-11");
+            comp.handleInput("\t"); // selects PIF-17 and scrolls it into view!
+            const afterTab2 = comp.render(144).map((l: string) => stripTerminalSequences(l)).join("\n");
+            expect(afterTab2).toContain("▸ Child:");
+            expect(afterTab2).toContain("PIF-17");
+            terminal.rows = 38;
+            comp.handleInput("\r"); // jump to PIF-17!
+            await flushTicks();
+            expect(comp.render(144).map((l: string) => stripTerminalSequences(l)).join("\n")).toContain(
+              "PIF-17 — Polish keyboard shortcuts",
+            );
+
+            // Backspace returns to Work tab without closing dashboard!
+            comp.handleInput("\x7f");
+            expect(closedCount).toBe(0);
+            expect(comp.render(144).map((l: string) => stripTerminalSequences(l)).join("\n")).toContain("[2:Work]");
+
+            // 3. Open Ticket View from Left Sidebar (`h`, move to PIF-10, `Enter`)
+            comp.handleInput("h");
+            comp.handleInput("j"); // PIF-10
+            comp.handleInput("\r");
+            await flushTicks();
+            expect(comp.render(144).map((l: string) => stripTerminalSequences(l)).join("\n")).toContain(
+              "PIF-10 — Goal: Complete Factory TUI UX",
+            );
+
+            // Answer card inline with `c` on PIF-16 (only once in dark theme pass)
+            if (themeName === "dark") {
+              comp.handleInput("h");
+              comp.handleInput("j"); // PIF-16
+              comp.handleInput("\r");
+              await flushTicks();
+              const cardDone = new Promise<void>((r) => notifyResolvers.push(r));
+              comp.handleInput("c");
+              await cardDone;
+              await flushTicks();
+              expect(decided).toEqual([{ card: "card-16", option: "yes", note: "Approved" }]);
+              expect(closedCount).toBe(0);
+            }
+
+            comp.handleInput("q");
+            return result;
+          },
+        },
+      };
+
+      await openFactoryDashboard(ctx as never, dataSource, { now: () => fixedNow });
+    }
+  });
+
+  it("renders a minimal, non-redundant context-aware footer without repeating tab labels or inline header actions", async () => {
+    const { dataSource } = makeWorkspaceDataSource();
+    const ctx = {
+      hasUI: true,
+      ui: {
+        notify: () => {},
+        select: async () => undefined,
+        input: async () => undefined,
+        custom: async (factory: any) => {
+          let result: any;
+          const comp = await factory(
+            { terminal: { rows: 30 }, requestRender: () => {} },
+            makeDarkTheme(),
+            {},
+            (r: any) => (result = r),
+          );
+
+          const checkFooter = (width: number, expectedLines: number) => {
+            const lines: string[] = comp.render(width);
+            for (const line of lines) expect(piVisibleWidth(line)).toBeLessThanOrEqual(width);
+            const footer = lines
+              .slice(-expectedLines)
+              .map((l) => stripTerminalSequences(l))
+              .join("\n");
+            // Must never repeat tab labels or inline header actions already visible on screen!
+            expect(footer).not.toContain("1:Today");
+            expect(footer).not.toContain("2:Work");
+            expect(footer).not.toContain("3:Agents");
+            expect(footer).not.toContain("1/2/3");
+            expect(footer).not.toContain("n/N:new");
+            expect(footer).not.toContain("…");
+            return footer;
+          };
+
+          // Center tab footer (wide / medium / narrow)
+          expect(checkFooter(144, 1)).toContain("h/l pane");
+          expect(checkFooter(110, 1)).toContain("t thread");
+          expect(checkFooter(80, 2)).toContain("b sidebar");
+
+          // Ticket View footer is context-aware (shows j/k scroll · Tab link and does NOT repeat Esc/Bksp!)
+          comp.handleInput("2");
+          comp.handleInput("\r");
+          const ticketFooterWide = checkFooter(144, 1);
+          expect(ticketFooterWide).toContain("j/k scroll");
+          expect(ticketFooterWide).toContain("Tab link");
+          expect(ticketFooterWide).not.toContain("Esc/Bksp");
+          const ticketFooterNarrow = checkFooter(80, 2);
+          expect(ticketFooterNarrow).toContain("j/k scroll");
+          expect(ticketFooterNarrow).not.toContain("Esc/Bksp");
+
+          // Thread Console footer is context-aware (shows i reply)
+          comp.handleInput("l");
+          expect(checkFooter(144, 1)).toContain("i reply");
+          expect(checkFooter(80, 2)).toContain("i reply");
+
+          comp.handleInput("q");
+          return result;
+        },
+      },
+    };
+    await openFactoryDashboard(ctx as never, dataSource, { now: () => fixedNow });
+  });
+
+  it("opens and focuses the thread that needs the user when pressing Enter on Needs you without closing or hiding the dashboard, while c answers inline", async () => {
+    const tasks: TaskRow[] = [
+      makeTask({
+        key: "PIF-20",
+        seq: 20,
+        title: "Worker task needing decision",
+        phase: "building",
+        worker_thread_id: "worker-20",
+      }),
+      makeTask({
+        key: "PIF-21",
+        seq: 21,
+        title: "Shaping ticket needing clarification",
+        phase: "shaping",
+        worker_thread_id: null,
+        orchestrator_thread_id: "orch-21",
+      }),
+    ];
+    const cards: CardRow[] = [
+      makeCard({
+        id: "card-20",
+        task_key: "PIF-20",
+        thread_id: "worker-20",
+        holder_kind: "human",
+        person_only: 1,
+        question: "Use SQLite WAL mode?",
+      }),
+      makeCard({
+        id: "card-21a",
+        task_key: "PIF-21",
+        thread_id: "orch-21",
+        holder_kind: "human",
+        person_only: 1,
+        question: "First question on PIF-21?",
+      }),
+      makeCard({
+        id: "card-21b",
+        task_key: "PIF-21",
+        thread_id: "orch-21",
+        holder_kind: "human",
+        person_only: 1,
+        question: "Split into two child tasks?",
+      }),
+    ];
+
+    const loadedThreads: string[] = [];
+    const { dataSource, decided } = makeWorkspaceDataSource({
+      listTasks: async () => tasks,
+      listCards: async (filter) =>
+        cards.filter(
+          (c) =>
+            (!filter?.taskKey || c.task_key === filter.taskKey) &&
+            (!filter?.status || c.status === filter.status),
+        ),
+      loadDashboardMeta: async () => ({
+        projects: [makeProject("pif", "PIF")],
+        delegates: [],
+        notes: [],
+        threads: [
+          {
+            threadId: "worker-20",
+            role: "worker",
+            targetLabel: "PIF-20",
+            taskKey: "PIF-20",
+            projectId: "pif",
+            retired: false,
+            model: "anthropic/claude-sonnet-4-6",
+            tokens: 1200,
+            state: "active",
+            activeTool: null,
+          },
+          {
+            threadId: "orch-21",
+            role: "orchestrator",
+            targetLabel: "PIF-21",
+            taskKey: "PIF-21",
+            projectId: "pif",
+            retired: false,
+            model: "anthropic/claude-sonnet-4-6",
+            tokens: 600,
+            state: "idle",
+            activeTool: null,
+          },
+        ],
+      }),
+      subscribeThread: async (threadId) => {
+        loadedThreads.push(threadId);
+        return {
+          subscribed: true as const,
+          transcript: makeSnapshot({
+            threadId,
+            role: threadId === "orch-21" ? "orchestrator" : "worker",
+            taskKey: threadId === "orch-21" ? "PIF-21" : "PIF-20",
+            messages: [{ id: `m-${threadId}`, role: "assistant", text: `Waiting on human in ${threadId}` }],
+            live: { state: "idle", queued: 0, turns: 1, activeTools: [], lastFailure: null },
+          }),
+          unsubscribe: () => {},
+        };
+      },
+    });
+
+    const flushTicks = async (count = 15) => {
+      for (let i = 0; i < count; i += 1) await Promise.resolve();
+    };
+    const hiddenCalls: boolean[] = [];
+    let customCalls = 0;
+    let closedCount = 0;
+    const notifyResolvers: Array<() => void> = [];
+
+    const ctx = {
+      hasUI: true,
+      ui: {
+        notify: () => notifyResolvers.shift()?.(),
+        select: async (_title: string, opts: string[]) => opts[0],
+        input: async () => "Confirmed via c",
+        custom: async (factory: any, opts: any) => {
+          customCalls += 1;
+          let result: any;
+          const comp = await factory(
+            { terminal: { rows: 30 }, requestRender: () => {} },
+            makeDarkTheme(),
+            {},
+            (r: any) => {
+              closedCount += 1;
+              result = r;
+            },
+          );
+          opts?.onHandle?.({
+            hide: () => {},
+            setHidden: (hidden: boolean) => hiddenCalls.push(hidden),
+            isHidden: () => false,
+            focus: () => {},
+            unfocus: () => {},
+            isFocused: () => true,
+            getBounds: () => undefined,
+          });
+
+          // 1. Move to card-21b (second card on PIF-21, orchestrator orch-21) in Today -> press Enter
+          comp.handleInput("j"); // card-21a
+          comp.handleInput("j"); // card-21b
+          comp.handleInput("\r"); // Enter on Needs you card!
+          await flushTicks();
+
+          // Dashboard MUST stay open and MUST NOT hide the overlay (no exit to main Pi thread)!
+          expect(closedCount).toBe(0);
+          expect(hiddenCalls).toEqual([]);
+          expect(loadedThreads).toContain("orch-21");
+
+          // Wide (144): Thread Console is focused AND shows orch-21 + selected card question visible!
+          const widePlain = comp.render(144).map((l: string) => stripTerminalSequences(l)).join("\n");
+          expect(widePlain).toContain("Waiting on human in orch-21");
+          expect(widePlain).toContain("Needs you (3)");
+          expect(widePlain).toContain("Split into two child tasks?");
+          expect(widePlain).toContain("i reply"); // footer reflects focused Thread Console
+
+          // Medium (110) & Narrow (80): Thread Console replaces Today AND STILL keeps selected card question visible!
+          const mediumPlain = comp.render(110).map((l: string) => stripTerminalSequences(l)).join("\n");
+          expect(mediumPlain).toContain("Waiting on human in orch-21");
+          expect(mediumPlain).toContain("Split into two child tasks?");
+          expect(mediumPlain).not.toContain("(c: answer)");
+          const narrowPlain = comp.render(80).map((l: string) => stripTerminalSequences(l)).join("\n");
+          expect(narrowPlain).toContain("Waiting on human in orch-21");
+          expect(narrowPlain).toContain("PIF-21");
+          expect(narrowPlain).toContain("Split into two child tasks?");
+          expect(narrowPlain).not.toContain("(c: answer)");
+
+          // 2. Press `c` to answer the EXACT opened card (card-21b, NOT card-21a!) inline without closing dashboard!
+          const answered = new Promise<void>((r) => notifyResolvers.push(r));
+          comp.handleInput("c");
+          await answered;
+          await flushTicks();
+          expect(decided).toEqual([{ card: "card-21b", option: "yes", note: "Confirmed via c" }]);
+          expect(closedCount).toBe(0);
+          expect(customCalls).toBe(1);
+          expect(hiddenCalls).toEqual([true, false]);
+
+          // 3. Resize from 144 -> 110 while Thread Console is focused, then press `t` ONCE -> returns immediately to Today!
+          comp.render(110);
+          comp.handleInput("t");
+          const afterFirstToggle = comp.render(110).map((l: string) => stripTerminalSequences(l)).join("\n");
+          expect(afterFirstToggle).toContain("[1:Today]");
+
+          comp.handleInput("q");
+          return result;
+        },
+      },
+    };
+
+    await openFactoryDashboard(ctx as never, dataSource, { now: () => fixedNow });
+    expect(customCalls).toBe(1);
+
+    // 4. Card banner and exact-card `c` answer work even while transcript is loading or when transcript load fails!
+    let rejectLoad!: (err: Error) => void;
+    const { dataSource: failDs, decided: failDecided } = makeWorkspaceDataSource({
+      listTasks: async () => tasks,
+      listCards: async (filter) =>
+        cards.filter(
+          (c) =>
+            (!filter?.taskKey || c.task_key === filter.taskKey) &&
+            (!filter?.status || c.status === filter.status),
+        ),
+      loadDashboardMeta: async () => ({
+        projects: [makeProject("pif", "PIF")],
+        delegates: [],
+        notes: [],
+        threads: [],
+      }),
+      subscribeThread: (threadId) => {
+        if (threadId === "orch-21") {
+          return new Promise((_, reject) => {
+            rejectLoad = reject;
+          });
+        }
+        return Promise.resolve({
+          subscribed: true as const,
+          transcript: makeSnapshot({ threadId }),
+          unsubscribe: () => {},
+        });
+      },
+      readThreadTranscript: async (threadId) => {
+        if (threadId === "orch-21") throw new Error("Transcript unavailable");
+        return makeSnapshot({ threadId });
+      },
+    });
+    const failNotify: Array<() => void> = [];
+    const ctxFail = {
+      hasUI: true,
+      ui: {
+        notify: () => failNotify.shift()?.(),
+        select: async (_title: string, opts: string[]) => opts[0],
+        input: async () => "Answered despite transcript failure",
+        custom: async (factory: any) => {
+          let result: any;
+          const comp = await factory(
+            { terminal: { rows: 24 }, requestRender: () => {} },
+            makeDarkTheme(),
+            {},
+            (r: any) => (result = r),
+          );
+          comp.handleInput("j"); // card-21a
+          comp.handleInput("j"); // card-21b
+          comp.handleInput("\r"); // opens orch-21 (pending load)
+
+          // While loading, card question is STILL visible in the narrow 80x24 Thread Console!
+          const whileLoading = comp.render(80).map((l: string) => stripTerminalSequences(l)).join("\n");
+          expect(whileLoading).toContain("Split into two child tasks?");
+          expect(whileLoading).toContain("Loading live thread transcript");
+
+          // After transcript load fails, card question is STILL visible AND `c` answers card-21b directly!
+          rejectLoad(new Error("Daemon stream closed"));
+          await flushTicks();
+          const afterFail = comp.render(80).map((l: string) => stripTerminalSequences(l)).join("\n");
+          expect(afterFail).toContain("Split into two child tasks?");
+
+          const doneAnswer = new Promise<void>((r) => failNotify.push(r));
+          comp.handleInput("c");
+          await doneAnswer;
+          await flushTicks();
+          expect(failDecided).toEqual([
+            { card: "card-21b", option: "yes", note: "Answered despite transcript failure" },
+          ]);
+
+          comp.handleInput("q");
+          return result;
+        },
+      },
+    };
+    await openFactoryDashboard(ctxFail as never, failDs, { now: () => fixedNow });
   });
 });

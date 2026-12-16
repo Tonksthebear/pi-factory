@@ -1167,4 +1167,93 @@ describe("active-branch UI state restore and disposal race safety", () => {
     expect(restored.syncOpenCards([card])).toBe(0);
     expect(mock2.sentMessages).toHaveLength(0);
   });
+
+  it("opens the Factory dashboard on bare /factory in interactive TUI sessions while keeping /factory help and non-UI fallback", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "pif-bare-factory-"));
+    tempDirs.push(dir);
+    const harness = await openHarness({ dataDir: dir });
+    try {
+      const mock = createMockPi();
+      const handle = registerFactoryExtension(mock.api, OPERATIONS, { engine: harness.factory.engine, host: harness.host });
+      const factoryCmd = mock.commands.get("factory")!;
+
+      // 1. Interactive TUI session (hasUI: true, mode undefined or "tui"): bare `/factory` opens the dashboard overlay directly.
+      let customCalls = 0;
+      const interactiveNotices: [string, string][] = [];
+      await factoryCmd.handler("", {
+        hasUI: true,
+        mode: "tui",
+        ui: {
+          setStatus: () => {},
+          notify: (text: string, level: string) => interactiveNotices.push([level, text]),
+          select: async () => undefined,
+          input: async () => undefined,
+          custom: async (factory: any) => {
+            customCalls += 1;
+            let result: any;
+            const comp = await factory(
+              { terminal: { rows: 30 }, requestRender: () => {} },
+              {
+                fg: (_c: string, t: string) => t,
+                bg: (_c: string, t: string) => t,
+                bold: (t: string) => t,
+              },
+              {},
+              (r: any) => (result = r),
+            );
+            const rendered = comp.render(140).join("\n");
+            expect(rendered).toContain("Nothing needs you");
+            comp.handleInput("q");
+            return result;
+          },
+        },
+      });
+      expect(customCalls).toBe(1);
+      expect(interactiveNotices).toEqual([]);
+
+      // 2. `/factory help` still prints command usage even when `hasUI: true`.
+      const helpNotices: [string, string][] = [];
+      await factoryCmd.handler("help", {
+        hasUI: true,
+        mode: "tui",
+        ui: {
+          setStatus: () => {},
+          notify: (text: string, level: string) => helpNotices.push([level, text]),
+          custom: async () => {
+            throw new Error("help must not open dashboard");
+          },
+        },
+      });
+      expect(helpNotices).toHaveLength(1);
+      expect(helpNotices[0]![0]).toBe("info");
+      expect(helpNotices[0]![1]).toContain("/factory list-tasks");
+      expect(helpNotices[0]![1]).toContain("Interactive TUI views:");
+
+      // 3. Headless/non-UI mode (`hasUI: false`) and RPC mode (`mode: "rpc"`) fall back to printing help.
+      for (const nonUiCtx of [
+        { hasUI: false },
+        { hasUI: true, mode: "rpc" as const },
+      ]) {
+        const notes: [string, string][] = [];
+        await factoryCmd.handler("", {
+          ...nonUiCtx,
+          ui: {
+            setStatus: () => {},
+            notify: (text: string, level: string) => notes.push([level, text]),
+            custom: async () => {
+              throw new Error("non-UI bare /factory must not open dashboard");
+            },
+          },
+        });
+        expect(notes).toHaveLength(1);
+        expect(notes[0]![0]).toBe("info");
+        expect(notes[0]![1]).toContain("/factory list-tasks");
+        expect(notes[0]![1]).toContain("Interactive TUI views:");
+      }
+
+      handle.disconnect();
+    } finally {
+      await harness.close();
+    }
+  });
 });

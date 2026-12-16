@@ -18,8 +18,9 @@ import { cardHolderLabel } from "../engine/delegation.js";
 import type { AgentThreadSummary, TaskDetail } from "../engine/engine.js";
 import type { CardRow, ProjectDelegateRow, ProjectPersonNoteRow, ProjectRow, TaskRow } from "../store/store.js";
 import { AgentSubscriptionManager } from "./agent-subscriptions.js";
-import { LiveThreadConsole, toSwapRole } from "./thread-console.js";
+import { LiveThreadConsole, toSwapRole, type ActiveCardBanner } from "./thread-console.js";
 import type { ThreadViewerDataSource } from "./thread-viewer.js";
+import { collectTicketLinks, renderTicketView } from "./ticket-view.js";
 import {
   createModalFrame,
   FULL_VIEWPORT_OVERLAY_OPTIONS,
@@ -447,9 +448,16 @@ export async function openFactoryDashboard(
     let zoomed = false;
     let mediumThreadOpen = false;
     let lastLayoutMode: DashboardLayoutMode = "wide";
+    const isMediumThreadVisible = (): boolean => mediumThreadOpen || focusedPane === "thread";
 
     let workFilter: TaskBoardFilter = options.initialState?.filter ?? "active";
     let workDetailOpen = options.initialState?.detailOpen ?? false;
+    let activeTicketKey: string | null = null;
+    let ticketScroll = 0;
+    let ticketLinkIndex = 0;
+    let scrollToSelectedLink = false;
+    let lastTicketMaxScroll = 0;
+    let lastTicketPageSize = 10;
     let selectedProjectId: string | null = null;
     let selectedTaskKey: string | null = options.initialState?.selectedTaskKey ?? tasks[0]?.key ?? null;
     let selectedBinding: {
@@ -457,6 +465,7 @@ export async function openFactoryDashboard(
       role: AgentThreadSummary["role"];
       taskKey: string | null;
       projectId: string | null;
+      cardId?: string | null;
     } | null = null;
 
     let sidebarIndex = 0;
@@ -547,6 +556,12 @@ export async function openFactoryDashboard(
     };
 
     const reconcileActiveConsoleAfterRefresh = () => {
+      if (selectedBinding?.cardId) {
+        const stillOpen = openCards.some((c) => c.id === selectedBinding!.cardId && c.status === "open");
+        if (!stillOpen) {
+          selectedBinding = { ...selectedBinding, cardId: null };
+        }
+      }
       const snap = threadConsole.snapshot;
       if (snap === null || snap.retired) return;
       const viewedId = snap.threadId;
@@ -671,6 +686,70 @@ export async function openFactoryDashboard(
       void threadConsole.loadThread(targetThread, selectedBinding);
     };
 
+    const resolveCardThreadBinding = (card: CardRow): typeof selectedBinding => {
+      const task = tasks.find((t) => t.key === card.task_key) ?? null;
+      const targetThreadId =
+        card.thread_id ||
+        card.holder_thread_id ||
+        primaryThreadForTask(task) ||
+        serverThreads.find((t) => t.taskKey === card.task_key && !t.retired)?.threadId ||
+        serverThreads.find((t) => t.taskKey === card.task_key)?.threadId ||
+        null;
+      if (!targetThreadId) return null;
+
+      let role: AgentThreadSummary["role"] = "worker";
+      if (task?.worker_thread_id === targetThreadId) {
+        role = "worker";
+      } else if (task?.orchestrator_thread_id === targetThreadId) {
+        role = "orchestrator";
+      } else if (task?.lead_thread_id === targetThreadId) {
+        role = "lead";
+      } else {
+        const matched =
+          serverThreads.find((t) => t.threadId === targetThreadId && t.taskKey === card.task_key) ??
+          serverThreads.find((t) => t.threadId === targetThreadId);
+        if (matched) {
+          role = matched.role;
+        } else if (
+          card.holder_thread_id === targetThreadId &&
+          (card.holder_kind === "orchestrator" || card.holder_kind === "lead" || card.holder_kind === "delegate")
+        ) {
+          role = card.holder_kind;
+        }
+      }
+
+      return {
+        threadId: targetThreadId,
+        role,
+        taskKey: card.task_key,
+        projectId: task?.project_id ?? null,
+        cardId: card.id,
+      };
+    };
+
+    const openTicketView = (taskKey: string) => {
+      activeTicketKey = taskKey;
+      selectedTaskKey = taskKey;
+      ticketScroll = 0;
+      ticketLinkIndex = 0;
+      scrollToSelectedLink = false;
+      focusedPane = "center";
+      mediumThreadOpen = false;
+      emitState();
+      loadDetailFor(taskKey);
+      syncWorkSelection(taskKey);
+      syncThreadForTask(taskKey);
+      requestRenderRef?.();
+    };
+
+    const closeTicketView = () => {
+      activeTicketKey = null;
+      ticketScroll = 0;
+      ticketLinkIndex = 0;
+      scrollToSelectedLink = false;
+      requestRenderRef?.();
+    };
+
     // Load initial thread into Right Thread Console with matching selectedBinding (project + role + task).
     const initialTask = selectedTaskKey ? (tasks.find((t) => t.key === selectedTaskKey) ?? tasks[0] ?? null) : (tasks[0] ?? null);
     const initialTaskThread = primaryThreadForTask(initialTask);
@@ -728,7 +807,8 @@ export async function openFactoryDashboard(
           statusBanner = "";
           reconcileActiveConsoleAfterRefresh();
           if (activeTab === "agents") syncAgentSubscriptions();
-          if (workDetailOpen && selectedTaskKey) loadDetailFor(selectedTaskKey);
+          if (activeTicketKey) loadDetailFor(activeTicketKey);
+          else if (workDetailOpen && selectedTaskKey) loadDetailFor(selectedTaskKey);
           requestRenderRef?.();
         })
         .catch((error) => {
@@ -884,6 +964,39 @@ export async function openFactoryDashboard(
         };
 
         const renderCenterPane = (width: number, height: number, focused: boolean): string[] => {
+          if (activeTicketKey !== null) {
+            const key = activeTicketKey;
+            const detail = loadedDetails.get(key);
+            const task = tasks.find((t) => t.key === key) ?? detail?.task ?? null;
+            const tabLabel = activeTab === "today" ? "Today" : activeTab === "work" ? "Work" : "Agents";
+            const rendered = renderTicketView({
+              width,
+              height,
+              focused,
+              rawTheme,
+              taskKey: key,
+              task,
+              detail,
+              allTasks: tasks,
+              openCards,
+              recentEvents: dataSource.recentEvents(key),
+              tabLabel,
+              statusBanner,
+              nowMs: nowFn(),
+              ticketScroll,
+              ticketLinkIndex,
+              scrollToSelectedLink,
+              taskGlyph,
+              resolveTaskStageLabel,
+              formatRelativeTime,
+            });
+            ticketScroll = rendered.ticketScroll;
+            ticketLinkIndex = rendered.ticketLinkIndex;
+            lastTicketMaxScroll = rendered.maxScroll;
+            lastTicketPageSize = rendered.pageSize;
+            scrollToSelectedLink = false;
+            return rendered.lines;
+          }
           const frame = createModalFrame(rawTheme, { focused });
           const { theme } = frame;
           const innerWidth = width >= 5 ? width - 4 : Math.max(1, width - 2);
@@ -982,7 +1095,7 @@ export async function openFactoryDashboard(
                 });
                 if (optPreview !== "") {
                   bodyRows.push({
-                    text: theme.fg("accent", truncateLine(`    ${optPreview}  (Enter/c: answer)`, innerWidth)),
+                    text: theme.fg("accent", truncateLine(`    ${optPreview}  (Enter: thread · c: answer)`, innerWidth)),
                     bg: rowBg,
                   });
                 }
@@ -1201,20 +1314,72 @@ export async function openFactoryDashboard(
             const fitted = truncateToWidth(text, safeWidth, "…", true);
             return frame.paintBg(PANEL_BG, theme.fg("muted", fitted));
           };
-          if (mode === "narrow") {
+
+          if (focusedPane === "center" && activeTicketKey !== null) {
+            if (mode === "narrow") {
+              return [
+                paintBar(" j/k scroll · Tab link · Enter jump · b sidebar"),
+                paintBar(" t thread · c card · s swap · p pause · q close"),
+              ];
+            }
             return [
-              paintBar(" b:sidebar  1:Today 2:Work 3:Agents  t:thread  z:zoom"),
-              paintBar(" j/k:move  Enter:open  n/N:new  c:card  s:swap  q:close"),
+              paintBar(
+                mode === "wide"
+                  ? " j/k scroll · Tab link · Enter jump · c card · s swap · p pause · z zoom · q close"
+                  : " j/k scroll · Tab link · Enter jump · t thread · c card · s swap · q close",
+              ),
             ];
           }
-          const wide =
-            mode === "wide"
-              ? " h/l:pane  1:Today 2:Work 3:Agents  j/k:move  Enter:open  z:zoom  o:tools  n/N:new  c:card  s:swap  p:pause  r:refresh  q:close"
-              : " h/l:pane  1/2/3:tab  t:thread  j/k:move  Enter:open  z:zoom  n/N:new  c:card  s:swap  p:pause  q:close";
-          return [paintBar(wide)];
+
+          if (focusedPane === "thread") {
+            if (mode === "narrow") {
+              return [
+                paintBar(" i reply · j/k scroll · o tools · b sidebar · t center"),
+                paintBar(" c card · s swap · p pause · z zoom · q close"),
+              ];
+            }
+            return [
+              paintBar(
+                mode === "wide"
+                  ? " h/l pane · i reply · j/k scroll · o tools · c card · s swap · p pause · z zoom · q close"
+                  : " h/l pane · i reply · j/k scroll · o tools · t back · c card · z zoom · q close",
+              ),
+            ];
+          }
+
+          if (focusedPane === "sidebar") {
+            if (mode === "narrow") {
+              return [
+                paintBar(" j/k move · Enter open · b center · t thread · z zoom"),
+                paintBar(" c card · s swap · p pause · q close"),
+              ];
+            }
+            return [
+              paintBar(
+                mode === "wide"
+                  ? " h/l pane · j/k move · Enter open · c card · s swap · p pause · z zoom · q close"
+                  : " h/l pane · j/k move · Enter open · t thread · c card · z zoom · q close",
+              ),
+            ];
+          }
+
+          if (mode === "narrow") {
+            return [
+              paintBar(" j/k move · Enter open · b sidebar · t thread · z zoom"),
+              paintBar(" c card · s swap · p pause · q close"),
+            ];
+          }
+          return [
+            paintBar(
+              mode === "wide"
+                ? " h/l pane · j/k move · Enter open · c card · s swap · p pause · z zoom · q close"
+                : " h/l pane · j/k move · Enter open · t thread · c card · s swap · z zoom · q close",
+            ),
+          ];
         };
 
         const resolveCenterTaskKey = (): string | null => {
+          if (activeTicketKey !== null) return activeTicketKey;
           if (activeTab === "today") {
             const items = buildTodayItems();
             const item = items[todayIndex];
@@ -1252,7 +1417,20 @@ export async function openFactoryDashboard(
               threadConsole.setStatus("No task is bound to this thread.", "info");
               return;
             }
-            runInPlaceModal((signal) => openCardAnswerModal(ctx, dataSource, { taskKey: boundTaskKey, signal }));
+            const boundCardId =
+              activeBinding?.cardId &&
+              openCards.some(
+                (c) => c.id === activeBinding.cardId && c.task_key === boundTaskKey && c.status === "open",
+              )
+                ? activeBinding.cardId
+                : undefined;
+            runInPlaceModal((signal) =>
+              openCardAnswerModal(ctx, dataSource, {
+                taskKey: boundTaskKey,
+                ...(boundCardId ? { cardId: boundCardId } : {}),
+                signal,
+              }),
+            );
           } else if (tcAction.type === "swap-thread") {
             const swapRole = activeBinding ? toSwapRole(activeBinding.role) : tcAction.role;
             const boundTaskKey = activeBinding ? activeBinding.taskKey : tcAction.taskKey;
@@ -1279,13 +1457,27 @@ export async function openFactoryDashboard(
             const layout = resolveDashboardLayout(safeWidth);
             lastLayoutMode = layout.mode;
 
-            const currentThreadTaskKey = threadConsole.snapshot?.taskKey ?? null;
+            const currentThreadTaskKey =
+              selectedBinding && selectedBinding.threadId === threadConsole.threadId
+                ? selectedBinding.taskKey
+                : (threadConsole.snapshot?.taskKey ?? null);
             const currentThreadTask = currentThreadTaskKey
               ? (tasks.find((t) => t.key === currentThreadTaskKey) ?? null)
               : null;
             const threadOpenCards = currentThreadTaskKey
               ? openCards.filter((c) => c.task_key === currentThreadTaskKey && c.status === "open").length
               : 0;
+            const boundOpenCard =
+              selectedBinding?.cardId && selectedBinding.threadId === threadConsole.threadId
+                ? (openCards.find((c) => c.id === selectedBinding!.cardId && c.status === "open") ?? null)
+                : null;
+            const activeCardBanner: ActiveCardBanner | null = boundOpenCard
+              ? {
+                  taskKey: boundOpenCard.task_key,
+                  question: boundOpenCard.question,
+                  options: parseCardOptions(boundOpenCard.options_json).map((o) => o.label),
+                }
+              : null;
 
             if (zoomed) {
               return threadConsole.renderPane(safeWidth, totalHeight, rawTheme, {
@@ -1293,6 +1485,7 @@ export async function openFactoryDashboard(
                 zoomed: true,
                 taskPaused: currentThreadTask?.paused === 1,
                 openCardCount: threadOpenCards,
+                activeCard: activeCardBanner,
               });
             }
 
@@ -1307,6 +1500,7 @@ export async function openFactoryDashboard(
                 zoomed: false,
                 taskPaused: currentThreadTask?.paused === 1,
                 openCardCount: threadOpenCards,
+                activeCard: activeCardBanner,
               });
               const combined: string[] = [];
               for (let i = 0; i < paneHeight; i += 1) {
@@ -1317,12 +1511,13 @@ export async function openFactoryDashboard(
 
             if (layout.mode === "medium") {
               const left = renderSidebarPane(layout.sidebarWidth, paneHeight, focusedPane === "sidebar");
-              const right = mediumThreadOpen
+              const right = isMediumThreadVisible()
                 ? threadConsole.renderPane(layout.threadWidth, paneHeight, rawTheme, {
                     focused: focusedPane === "thread",
                     zoomed: false,
                     taskPaused: currentThreadTask?.paused === 1,
                     openCardCount: threadOpenCards,
+                    activeCard: activeCardBanner,
                   })
                 : renderCenterPane(layout.centerWidth, paneHeight, focusedPane === "center");
               const combined: string[] = [];
@@ -1341,6 +1536,7 @@ export async function openFactoryDashboard(
                       zoomed: false,
                       taskPaused: currentThreadTask?.paused === 1,
                       openCardCount: threadOpenCards,
+                      activeCard: activeCardBanner,
                     })
                   : renderCenterPane(safeWidth, paneHeight, true);
             return [...pane, ...helpLines].slice(0, totalHeight);
@@ -1370,6 +1566,16 @@ export async function openFactoryDashboard(
               return;
             }
 
+            // Return from Ticket View to the previous Center tab without closing the dashboard
+            if (
+              focusedPane === "center" &&
+              activeTicketKey !== null &&
+              (matchesKey(data, Key.escape) || matchesKey(data, Key.backspace) || data === "\x7f" || data === "\b")
+            ) {
+              closeTicketView();
+              return;
+            }
+
             // Global close
             if (matchesKey(data, Key.escape) || matchesKey(data, "q")) {
               cleanup();
@@ -1388,7 +1594,7 @@ export async function openFactoryDashboard(
             // Pane focus switching: h/l or Ctrl+Left/Ctrl+Right
             if (matchesKey(data, "h") || matchesKey(data, Key.ctrl("left"))) {
               if (focusedPane === "thread") {
-                focusedPane = lastLayoutMode === "medium" && mediumThreadOpen ? "sidebar" : "center";
+                focusedPane = lastLayoutMode === "medium" && isMediumThreadVisible() ? "sidebar" : "center";
               } else if (focusedPane === "center") {
                 focusedPane = "sidebar";
               }
@@ -1397,7 +1603,7 @@ export async function openFactoryDashboard(
             }
             if (matchesKey(data, "l") || matchesKey(data, Key.ctrl("right"))) {
               if (focusedPane === "sidebar") {
-                focusedPane = lastLayoutMode === "medium" && mediumThreadOpen ? "thread" : "center";
+                focusedPane = lastLayoutMode === "medium" && isMediumThreadVisible() ? "thread" : "center";
               } else if (focusedPane === "center") {
                 focusedPane = "thread";
                 if (lastLayoutMode === "medium") mediumThreadOpen = true;
@@ -1413,8 +1619,9 @@ export async function openFactoryDashboard(
             }
             if (matchesKey(data, "t")) {
               if (lastLayoutMode === "medium") {
-                mediumThreadOpen = !mediumThreadOpen;
-                focusedPane = mediumThreadOpen ? "thread" : "center";
+                const nextOpen = !isMediumThreadVisible();
+                mediumThreadOpen = nextOpen;
+                focusedPane = nextOpen ? "thread" : "center";
               } else if (lastLayoutMode === "narrow") {
                 focusedPane = focusedPane === "thread" ? "center" : "thread";
               } else {
@@ -1425,6 +1632,9 @@ export async function openFactoryDashboard(
             }
 
             if (matchesKey(data, "1")) {
+              activeTicketKey = null;
+              ticketScroll = 0;
+              ticketLinkIndex = 0;
               activeTab = "today";
               focusedPane = "center";
               mediumThreadOpen = false;
@@ -1434,6 +1644,9 @@ export async function openFactoryDashboard(
               return;
             }
             if (matchesKey(data, "2")) {
+              activeTicketKey = null;
+              ticketScroll = 0;
+              ticketLinkIndex = 0;
               activeTab = "work";
               focusedPane = "center";
               mediumThreadOpen = false;
@@ -1443,6 +1656,9 @@ export async function openFactoryDashboard(
               return;
             }
             if (matchesKey(data, "3")) {
+              activeTicketKey = null;
+              ticketScroll = 0;
+              ticketLinkIndex = 0;
               activeTab = "agents";
               focusedPane = "center";
               mediumThreadOpen = false;
@@ -1477,7 +1693,7 @@ export async function openFactoryDashboard(
 
             // Global action shortcuts from Sidebar or Center (in-place modals!)
             if (matchesKey(data, "c")) {
-              if (activeTab === "today") {
+              if (activeTicketKey === null && activeTab === "today") {
                 const items = buildTodayItems();
                 const current = items[todayIndex];
                 if (current?.kind === "card") {
@@ -1551,6 +1767,12 @@ export async function openFactoryDashboard(
                   emitState();
                   syncWorkSelection(item.task.key);
                   syncThreadForTask(item.task.key);
+                  if (activeTicketKey !== null) {
+                    activeTicketKey = item.task.key;
+                    ticketScroll = 0;
+                    ticketLinkIndex = 0;
+                    loadDetailFor(item.task.key);
+                  }
                 }
                 if (activeTab === "agents") syncAgentSubscriptions();
                 requestRenderRef?.();
@@ -1566,9 +1788,74 @@ export async function openFactoryDashboard(
                 return;
               }
               if (matchesKey(data, Key.enter) || data === "\n") {
-                applySidebarSelection();
-                focusedPane = "center";
+                const item = items[sidebarIndex];
+                if (item?.kind === "task") {
+                  selectedProjectId = item.projectId;
+                  openTicketView(item.task.key);
+                } else {
+                  applySidebarSelection();
+                  activeTicketKey = null;
+                  ticketScroll = 0;
+                  ticketLinkIndex = 0;
+                  focusedPane = "center";
+                  requestRenderRef?.();
+                }
+                return;
+              }
+              return;
+            }
+
+            // Center pane: Ticket Detail View navigation
+            if (activeTicketKey !== null) {
+              if (matchesKey(data, "j") || matchesKey(data, Key.down)) {
+                ticketScroll = Math.min(lastTicketMaxScroll, ticketScroll + 1);
                 requestRenderRef?.();
+                return;
+              }
+              if (matchesKey(data, "k") || matchesKey(data, Key.up)) {
+                ticketScroll = Math.max(0, ticketScroll - 1);
+                requestRenderRef?.();
+                return;
+              }
+              if (matchesKey(data, Key.pageDown) || matchesKey(data, Key.ctrl("d"))) {
+                ticketScroll = Math.min(lastTicketMaxScroll, ticketScroll + lastTicketPageSize);
+                requestRenderRef?.();
+                return;
+              }
+              if (matchesKey(data, Key.pageUp) || matchesKey(data, Key.ctrl("u"))) {
+                ticketScroll = Math.max(0, ticketScroll - lastTicketPageSize);
+                requestRenderRef?.();
+                return;
+              }
+              if (matchesKey(data, "g")) {
+                ticketScroll = 0;
+                requestRenderRef?.();
+                return;
+              }
+              if (matchesKey(data, Key.shift("g"))) {
+                ticketScroll = lastTicketMaxScroll;
+                requestRenderRef?.();
+                return;
+              }
+              const currentTask = tasks.find((t) => t.key === activeTicketKey) ?? loadedDetails.get(activeTicketKey)?.task ?? null;
+              const links = currentTask ? collectTicketLinks(currentTask, loadedDetails.get(activeTicketKey), tasks) : [];
+              if (links.length > 0 && matchesKey(data, Key.tab)) {
+                ticketLinkIndex = (ticketLinkIndex + 1) % links.length;
+                scrollToSelectedLink = true;
+                requestRenderRef?.();
+                return;
+              }
+              if (links.length > 0 && matchesKey(data, Key.shift("tab"))) {
+                ticketLinkIndex = (ticketLinkIndex - 1 + links.length) % links.length;
+                scrollToSelectedLink = true;
+                requestRenderRef?.();
+                return;
+              }
+              if (links.length > 0 && (matchesKey(data, Key.enter) || data === "\n")) {
+                const target = links[Math.max(0, Math.min(ticketLinkIndex, links.length - 1))];
+                if (target) {
+                  openTicketView(target.key);
+                }
                 return;
               }
               return;
@@ -1587,9 +1874,20 @@ export async function openFactoryDashboard(
                 } else if (current?.kind === "card") {
                   selectedTaskKey = current.card.task_key;
                   syncWorkSelection(current.card.task_key);
-                  syncThreadForTask(current.card.task_key);
+                  const binding = resolveCardThreadBinding(current.card);
+                  selectedBinding = binding;
+                  void threadConsole.loadThread(binding?.threadId ?? null, binding);
                 } else if (current?.kind === "note") {
-                  void threadConsole.loadThread(current.note.author_thread_id);
+                  selectedBinding = current.note.author_thread_id
+                    ? {
+                        threadId: current.note.author_thread_id,
+                        role: "delegate",
+                        taskKey: null,
+                        projectId: current.note.project,
+                        cardId: null,
+                      }
+                    : null;
+                  void threadConsole.loadThread(current.note.author_thread_id, selectedBinding);
                 }
               };
               if (matchesKey(data, "j") || matchesKey(data, Key.down)) {
@@ -1607,21 +1905,22 @@ export async function openFactoryDashboard(
               if (matchesKey(data, Key.enter) || data === "\n") {
                 const current = items[todayIndex];
                 if (current?.kind === "card") {
-                  runInPlaceModal((signal) =>
-                    openCardAnswerModal(ctx, dataSource, {
-                      taskKey: current.card.task_key,
-                      cardId: current.card.id,
-                      signal,
-                    }),
-                  );
+                  selectedTaskKey = current.card.task_key;
+                  syncWorkSelection(current.card.task_key);
+                  const binding = resolveCardThreadBinding(current.card);
+                  if (binding !== null) {
+                    selectedBinding = binding;
+                    void threadConsole.loadThread(binding.threadId, binding);
+                    focusedPane = "thread";
+                    if (lastLayoutMode === "medium") mediumThreadOpen = true;
+                    requestRenderRef?.();
+                  } else {
+                    openTicketView(current.card.task_key);
+                  }
                   return;
                 }
                 if (current?.kind === "running") {
-                  selectedTaskKey = current.task.key;
-                  syncThreadForTask(current.task.key);
-                  focusedPane = "thread";
-                  if (lastLayoutMode === "medium") mediumThreadOpen = true;
-                  requestRenderRef?.();
+                  openTicketView(current.task.key);
                   return;
                 }
                 if (current?.kind === "note" && current.note.author_thread_id) {
@@ -1674,12 +1973,7 @@ export async function openFactoryDashboard(
                 return;
               }
               if (matchesKey(data, Key.enter) || data === "\n") {
-                workDetailOpen = !workDetailOpen;
-                selectedTaskKey = visible[workIndex]!.task.key;
-                emitState();
-                if (workDetailOpen) loadDetailFor(selectedTaskKey);
-                syncThreadForTask(selectedTaskKey);
-                requestRenderRef?.();
+                openTicketView(visible[workIndex]!.task.key);
                 return;
               }
               return;

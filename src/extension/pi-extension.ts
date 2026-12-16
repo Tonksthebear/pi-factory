@@ -84,7 +84,7 @@ interface InteractiveCommandSpec {
 const INTERACTIVE_COMMANDS: readonly InteractiveCommandSpec[] = [
   {
     name: "dashboard",
-    usage: "/factory dashboard",
+    usage: "/factory (or /factory dashboard)",
     summary: "Open the full-viewport 3-pane Factory workspace (aliases: /factory board, /factory ui).",
   },
   {
@@ -277,7 +277,7 @@ export function registerWithTransport(
   const allCompletionNames = [...new Set([...commandNames, ...interactiveNames, "help"])];
 
   pi.registerCommand("factory", {
-    description: "Factory tasks, gates, cards and interactive board: /factory help",
+    description: "Open the Factory dashboard, or run /factory help",
     getArgumentCompletions: (prefix) =>
       allCompletionNames
         .filter((name) => name.startsWith(prefix.trim()))
@@ -288,7 +288,12 @@ export function registerWithTransport(
       const words = splitWords(args);
       const [subcommand, firstArg] = words;
 
-      if (subcommand === "board" || subcommand === "ui" || subcommand === "dashboard") {
+      if (
+        subcommand === "board" ||
+        subcommand === "ui" ||
+        subcommand === "dashboard" ||
+        (subcommand === undefined && isInteractiveTui(ctx))
+      ) {
         await openFactoryDashboard(ctx, transport.dataSource, {
           initialState: watch.uiState,
           onStateChange: (patch) => {
