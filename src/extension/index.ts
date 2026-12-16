@@ -9,6 +9,19 @@ import { registerDaemonFactoryExtension } from "./daemon-transport.js";
 import type { FactoryExtensionOptions } from "./pi-extension.js";
 import { requiresThreadCredential, type SessionRole } from "./sandbox.js";
 
+export {
+  formatRelativeTime,
+  openFactoryDashboard,
+  openNewTaskPrompt,
+  openNewTicketPrompt,
+  resolveDashboardLayout,
+  type DashboardAction,
+  type DashboardLayout,
+  type DashboardLayoutMode,
+  type DashboardOptions,
+  type DashboardPane,
+  type DashboardTab,
+} from "./dashboard.js";
 export { registerDaemonFactoryExtension } from "./daemon-transport.js";
 export {
   registerFactoryExtension,
@@ -30,6 +43,26 @@ export {
   type SandboxPolicy,
   type SessionRole,
 } from "./sandbox.js";
+export {
+  formatCompactToolSummary,
+  LiveThreadConsole,
+  ThreadComposer,
+  type ComposerInputResult,
+  type LiveThreadConsoleAction,
+  type LiveThreadConsoleRenderOptions,
+} from "./thread-console.js";
+export {
+  applyThreadUpdate,
+  openTaskThreadViewer,
+  openThreadViewer,
+  resolveThreadSendRoute,
+  type ThreadSendRoute,
+  type ThreadViewerDataSource,
+  type ThreadViewerOptions,
+  type ThreadViewerSubscribeOptions,
+  type ThreadViewerSubscriptionFailed,
+  type ThreadViewerSubscriptionResult,
+} from "./thread-viewer.js";
 export {
   clearFactoryStatus,
   FACTORY_STATUS_KEY,

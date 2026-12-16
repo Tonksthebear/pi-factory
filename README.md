@@ -94,16 +94,18 @@ Every command below is generated from `src/operations/index.ts`. Run `/factory h
 - `/factory shaping-agents <project> <role> [--provider <value>] [--model <value>] [--reasoning <value>] [--permission <value>] [--clear <value>]` — Show, set, or clear a project's ticket shaping orchestrator and reviewer agents.
 - `/factory list-tasks [--project <value>] [--phase <value>]` — List tasks, optionally of one project or phase.
 - `/factory get-task <key>` — Show a task: its stage, gate runs, cards and threads.
+- `/factory thread <id> [--limit <value>]` — Show a thread's status, recent transcript messages, and active tool state.
 - `/factory cards [--task <value>] [--status <value>]` — List cards, optionally of one task.
 - `/factory decide <card> <option> [--note <value>] [--hand-up <value>] [--ask-person <value>]` — Answer a card with an option, hand it up to the next holder, or ask the person from a stop card.
-- `/factory steer <key> <text>` — Send guidance to a task's active worker without resetting task or gate state.
-- `/factory message <key> <text>` — Send a message to a task or goal's orchestrator thread without resetting task state.
+- `/factory steer <key> <text> [--thread <value>]` — Send guidance to a task's active worker without resetting task or gate state.
+- `/factory message <key> <text> [--thread <value>]` — Send a message to a task or goal's orchestrator thread without resetting task state.
 - `/factory tell <thread> <text>` — Send a direct attributed message to another thread in the same Factory daemon.
 - `/factory watch <task> [--project <value>] [--pipeline <value>] [--kinds <value>] [--mode <value>] [--until <value>] [--thread <value>]` — Subscribe a thread to task, project, or pipeline Factory events.
 - `/factory unwatch <id> [--task <value>] [--thread <value>]` — Remove one watch by id, or matching watches for a task or thread.
 - `/factory watches [--thread <value>]` — List persisted event watches, all or for one thread.
 - `/factory events [--since <value>] [--task <value>] [--project <value>] [--limit <value>]` — Read Factory events since a cursor, oldest first.
 - `/factory delegate <project> <thread>` — Show, set, or clear a project's delegate thread (`"none"` clears).
+- `/factory tell-person <project> <text>` — Read a project's Today status note (omit `<text>`), or replace it as the project's current delegate.
 - `/factory lead <key> <thread>` — Show, set, or clear a task or goal's lead thread (`"none"` clears).
 - `/factory slice <project> <action> <name> <lead> [--scope <value>] [--labels <value>]` — List a project's standing slices, create one, or hand one over to another lead.
 - `/factory cancel <key>` — Cancel a task; its worktree stays.
@@ -130,15 +132,24 @@ Every command below is generated from `src/operations/index.ts`. Run `/factory h
 
 The Pi extension adds interactive views on top of the registry commands:
 
-- `/factory board` (aliases: `/factory ui`, `/factory dashboard`) — Open the interactive task board overlay (`ctx.ui.custom()`) with viewport scrolling.
-  - `j` / `k` or arrow keys: Move selection (scrolls automatically to keep the selected task visible).
-  - `1` / `2` / `3` / `4` or `Tab`: Filter tasks (`active`, `queued`, `done`, `all`).
-  - `Enter`: Toggle task details (stage, gate runs, open cards, recent events).
-  - `J` / `K`, `[` / `]`, or `PageDown` / `PageUp`: Scroll through all detail lines when details are open.
-  - `c`: Open the card answer modal for the selected task.
-  - `s`: Open the `swap-thread` model picker for the selected task.
-  - `r`: Refresh tasks and cards.
-  - `q` or `Esc`: Close the overlay.
+- `/factory dashboard` (aliases: `/factory board`, `/factory ui`) — Open the full-viewport 3-pane BB-style Factory workspace (`ctx.ui.custom()`) with responsive layouts (`>= 130` cols: 3 panes side by side; `96–129` cols: 2 panes with `t` toggling the thread console; `< 96` cols including `80×24`: single switchable pane with a 2-line help bar):
+  - **Left Sidebar**: Projects grouped with delegate status and elapsed time, plus nested goal trees and child task chips.
+  - **Center Workspace**: Human-first hero header (`Nothing needs you` vs `N cards need you`, running count, `[+ New task (n)]`, `[+ New ticket (N)]`) and 3 tabs:
+    - `1` (`Today`): **Needs you** open cards with inline option preview and quick answer, **From delegates** latest `tell-person` notes per project, and **Running now** active tasks.
+    - `2` (`Work`): Filterable task and goal tree (`f` / `Tab` cycles `active`, `queued`, `done`, `all`) with expandable task details (`Enter`).
+    - `3` (`Agents`): Active and idle threads (`worker`, `reviewer`, `orchestrator`, `delegate`, `lead`) with model, tokens, and `LiveDoc` status (`Enter` focuses the thread in the Right Thread Console).
+  - **Right Pane (Live Thread Console)**: Docked live Pi conversation with streaming `LiveDoc` output, active tool status, collapsible/expandable tool-call blocks (`o`), full-featured multi-line bottom composer (`i` / `Enter` to type, `Left` / `Right` / `Home` / `End` cursor movement, `Shift+Enter` or `Alt+Enter` for newlines, `Up` / `Down` sent-message history, `Enter` to send via `steer` / `message` / `tell` with optimistic echo), and inline actions:
+    - `z`: Toggle full-screen zoom on the active thread console (`z` or `Esc` pops back to the workspace).
+    - `o`: Expand or collapse tool-call arguments and outputs inline.
+    - `c`: Answer an open decision card for the selected task.
+    - `s`: Open the `swap-thread` model picker for the selected task.
+    - `p`: Pause or resume the selected task inline.
+  - **Workspace navigation & quick actions**: `h` / `l` or `Ctrl+Left` / `Ctrl+Right` switches pane focus, `b` toggles the sidebar, `t`: Open the live thread viewer / focus or toggle the Thread Console, `n` / `N` opens quick New Task / New Ticket prompts, `r` refreshes, and `q` or `Esc` closes the workspace and unsubscribes all streams.
+- `/factory thread <id>` — Open the interactive live thread viewer and console (`ctx.ui.custom()`) subscribed to real-time updates via `subscribe_thread` (falls back to formatted transcript output when `ctx.hasUI` is `false`).
+  - `j` / `k`, arrow keys, or `PageUp` / `PageDown`: Scroll the conversation transcript.
+  - `g` / `G`: Jump to the top or jump to the bottom and re-enable auto-follow.
+  - `i` or `Enter`: Focus the bottom input prompt to send a message directly to the viewed thread (routes via `steer` for a task's active worker, `message` for an orchestrator, or `tell` for any other thread).
+  - `Esc`: Exit input mode, or close the viewer and unsubscribe when in browse mode (`q` also closes in browse mode).
 - `/factory answer [card-id]` — Open a `ctx.ui.select()` modal to pick and answer an open decision card (press `Esc` on any prompt, including the optional note, to cancel without answering).
 - `/factory swap [task-key]` — Open a `ctx.ui.select()` picker to swap an active task onto another provider and model.
 
@@ -162,6 +173,7 @@ The single operations registry generates all `factory_*` agent tools. Role rules
 | `factory_shaping_agents` | `any` | Show, set, or clear a project's shaping orchestrator and reviewer agents. |
 | `factory_list_tasks` | `any` | List Factory tasks with their phase. |
 | `factory_get_task` | `any`, `reviewer` | Inspect a task, its gate runs, cards, and threads. |
+| `factory_thread` | `any` | Inspect a durable thread's transcript, tool calls, and live status. |
 | `factory_submit` | `worker` | Submit stage work and criterion evidence to the gate. |
 | `factory_ask` | `worker`, `orchestrator` | Open a decision card with 2 to 4 options. |
 | `factory_review` | `reviewer` | Record a `pass` or `fail` independent review. |
@@ -175,6 +187,7 @@ The single operations registry generates all `factory_*` agent tools. Role rules
 | `factory_watches` | `any` | List persisted event watch subscriptions. |
 | `factory_events` | `any` | Read Factory events since a cursor, oldest first. |
 | `factory_delegate` | `any` | Show, set, or clear a project's delegate thread. |
+| `factory_tell_person` | `any` | Read or update a project's Today status note for the human. |
 | `factory_lead` | `any` | Show, set, or clear a task or goal's lead thread. |
 | `factory_slice` | `any` | List, create, or hand over standing project slices with lead threads. |
 | `factory_cancel` | `any` | Cancel a task that has not merged. |
@@ -277,4 +290,4 @@ node ./dist/src/daemon/cli.js stop
 - **Daemon connection closed or stale socket**: Run `/factory repair` or any `/factory` command again. The extension automatically reconnects and restarts `pi-factoryd` if the previous process exited.
 - **Missing or broken worktree after a crash**: Run `/factory repair` to reconcile missing worktrees and release held conversations once their checkouts are usable.
 - **Tool call blocked by sandbox or rotated delegate credential**: Check `PI_FACTORY_ROLE`, `PI_FACTORY_TOKEN`, and `PI_FACTORY_PROTECTED_PATHS`. `worker`, `reviewer`, and `delegate` sessions require a vouched `PI_FACTORY_TOKEN` matching their role and never fall back to `factoryd.token`. If `pi-factoryd` restarts and rotates a delegate's token, exit and restart the Pi session with the fresh `PI_FACTORY_TOKEN`. Reviewers run read-only under the OS shell sandbox (failing closed if unavailable), workers cannot self-judge or loosen their own task's gate, and no session can read `factoryd.token` inside `PI_FACTORY_DATA_DIR`.
-- **Interactive overlay unavailable**: `/factory board`, `/factory answer`, and `/factory swap` require an interactive Pi TUI session (`ctx.hasUI === true`). In headless or print mode, use `/factory list-tasks`, `/factory cards`, `/factory decide`, and `/factory swap-thread`.
+- **Interactive overlay unavailable**: `/factory board`, `/factory answer`, and `/factory swap` require an interactive Pi TUI session (`ctx.hasUI === true`). In headless or print mode, use `/factory list-tasks`, `/factory cards`, `/factory decide`, and `/factory swap-thread`; `/factory thread <id>` falls back automatically to formatted transcript output.

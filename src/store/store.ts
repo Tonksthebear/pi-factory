@@ -164,6 +164,14 @@ export interface ProjectDelegateRow {
   updated_at: number;
 }
 
+export interface ProjectPersonNoteRow {
+  project: string;
+  author_thread_id: string | null;
+  author_label: string;
+  body: string;
+  updated_at: number;
+}
+
 export interface SliceRow {
   id: number;
   project_id: string;
@@ -752,6 +760,14 @@ export class Store {
   events(taskKey: string): EventRow[] {
     return this.db.prepare("SELECT * FROM events WHERE task_key = ? ORDER BY id").all(taskKey) as EventRow[];
   }
+  latestTaskEventAt(taskKey: string, kinds: readonly string[]): number | null {
+    if (kinds.length === 0) return null;
+    const placeholders = kinds.map(() => "?").join(", ");
+    const row = this.db
+      .prepare(`SELECT created_at FROM events WHERE task_key = ? AND kind IN (${placeholders}) ORDER BY id DESC LIMIT 1`)
+      .get(taskKey, ...kinds) as { created_at: number } | undefined;
+    return row?.created_at ?? null;
+  }
   latestEventId(): number {
     const row = this.db.prepare("SELECT COALESCE(MAX(id), 0) AS max_id FROM events").get() as { max_id: number } | undefined;
     return row?.max_id ?? 0;
@@ -1065,11 +1081,37 @@ export class Store {
   projectDelegate(projectId: string): ProjectDelegateRow | null {
     return (this.db.prepare("SELECT * FROM project_delegates WHERE project_id = ?").get(projectId) as ProjectDelegateRow | undefined) ?? null;
   }
+  listProjectDelegates(): ProjectDelegateRow[] {
+    return this.db.prepare("SELECT * FROM project_delegates ORDER BY project_id").all() as ProjectDelegateRow[];
+  }
   projectDelegatesByThread(threadId: string): ProjectDelegateRow[] {
     return this.db.prepare("SELECT * FROM project_delegates WHERE thread_id = ? ORDER BY project_id").all(threadId) as ProjectDelegateRow[];
   }
   clearProjectDelegate(projectId: string): boolean {
     return this.db.prepare("DELETE FROM project_delegates WHERE project_id = ?").run(projectId).changes === 1;
+  }
+  setProjectPersonNote(
+    project: string,
+    note: { authorThreadId: string | null; authorLabel: string; body: string },
+  ): ProjectPersonNoteRow {
+    this.db
+      .prepare(
+        `INSERT INTO project_person_notes (project, author_thread_id, author_label, body, updated_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT (project) DO UPDATE SET
+           author_thread_id = excluded.author_thread_id,
+           author_label = excluded.author_label,
+           body = excluded.body,
+           updated_at = excluded.updated_at`,
+      )
+      .run(project, note.authorThreadId, note.authorLabel, note.body, this.now());
+    return this.projectPersonNote(project)!;
+  }
+  projectPersonNote(project: string): ProjectPersonNoteRow | null {
+    return (this.db.prepare("SELECT * FROM project_person_notes WHERE project = ?").get(project) as ProjectPersonNoteRow | undefined) ?? null;
+  }
+  listProjectPersonNotes(): ProjectPersonNoteRow[] {
+    return this.db.prepare("SELECT * FROM project_person_notes ORDER BY updated_at DESC, project ASC").all() as ProjectPersonNoteRow[];
   }
   setTaskLead(taskKey: string, threadId: string | null): void {
     this.db.prepare("UPDATE tasks SET lead_thread_id = ?, lead_gen = lead_gen + 1, updated_at = ? WHERE key = ?").run(threadId, this.now(), taskKey);

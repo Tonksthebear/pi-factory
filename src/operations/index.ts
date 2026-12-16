@@ -13,6 +13,7 @@ import { FactoryError } from "../errors.js";
 import { TASK_PHASES } from "../store/migrations.js";
 import type { CardRow, TaskRow } from "../store/store.js";
 import { operation, type AnyOperation } from "./registry.js";
+import { formatThreadTranscript } from "./thread.js";
 
 const key = z.string().min(1).max(40).describe("The task's key, for example PIF-1.");
 
@@ -355,6 +356,22 @@ export const OPERATIONS: readonly AnyOperation[] = [
     format: detailText,
   }),
   operation({
+    name: "thread",
+    summary: "Show a thread's status, recent transcript messages, and active tool state.",
+    description: "Read a durable thread's metadata, recent conversation messages, tool calls, and live turn status.",
+    input: z.object({
+      id: z.string().trim().min(1).max(100).describe("The thread id."),
+      limit: z.number().int().min(1).max(500).optional().describe("Maximum recent messages to include (default 50)."),
+    }),
+    positionals: ["id"],
+    roles: ["any"],
+    surfaces: { tool: true, command: true },
+    writes: false,
+    execute: (input, by, { engine }) =>
+      engine.threadTranscript(input.id, input.limit === undefined ? {} : { limit: input.limit }, by),
+    format: formatThreadTranscript,
+  }),
+  operation({
     name: "submit",
     summary: "Submit the stage's work to its gate.",
     description: "Submit your work to the stage's gate: a summary and, for every acceptance criterion by its number, the evidence that it holds. The Factory commits what is left in your checkout. End your turn after it.",
@@ -452,12 +469,13 @@ export const OPERATIONS: readonly AnyOperation[] = [
     input: z.object({
       key,
       text: z.string().trim().min(1).max(8000).describe("Guidance to send to the active worker."),
+      thread: z.string().trim().min(1).max(100).optional().describe("Optional expected active worker thread id."),
     }),
     positionals: ["key", "text"],
     roles: ["any"],
     surfaces: { tool: true, command: true },
     writes: true,
-    execute: (input, by, { engine }) => engine.steer(input.key, input.text, by),
+    execute: (input, by, { engine }) => engine.steer(input.key, input.text, by, input.thread),
     format: (res) => `Steered ${res.key} (worker ${res.threadId}); task remains ${res.phase}.`,
   }),
   operation({
@@ -467,12 +485,13 @@ export const OPERATIONS: readonly AnyOperation[] = [
     input: z.object({
       key,
       text: z.string().trim().min(1).max(8000).describe("Message to send to the orchestrator thread."),
+      thread: z.string().trim().min(1).max(100).optional().describe("Optional expected active orchestrator thread id."),
     }),
     positionals: ["key", "text"],
     roles: ["any"],
     surfaces: { tool: true, command: true },
     writes: true,
-    execute: (input, by, { engine }) => engine.message(input.key, input.text, by),
+    execute: (input, by, { engine }) => engine.message(input.key, input.text, by, input.thread),
     format: (res) => `Messaged ${res.key} orchestrator (${res.threadId}); task remains ${res.phase}.`,
   }),
   operation({
@@ -488,7 +507,7 @@ export const OPERATIONS: readonly AnyOperation[] = [
     surfaces: { tool: true, command: true },
     writes: true,
     execute: (input, by, { engine }) => engine.tell(input.thread, input.text, by),
-    format: (res) => `Told thread ${res.threadId} (from ${res.from}).`,
+    format: (res) => `Queued tell for thread ${res.threadId} (from ${res.from}).`,
   }),
   operation({
     name: "watch",
@@ -612,6 +631,29 @@ export const OPERATIONS: readonly AnyOperation[] = [
       delegate === null
         ? `${projectId}${changed ? " now" : ""} has no project delegate.`
         : `${projectId}${changed ? " now" : ""} has project delegate ${delegate.thread_id}.`,
+  }),
+  operation({
+    name: "tell-person",
+    summary: "Read or update a project's Today status note for the human.",
+    description: "Read the latest Today status note for a project when text is omitted, or replace it when text is provided. Agent callers must be the project's current delegate.",
+    input: z.object({
+      project: z.string().trim().min(1).max(100).describe("The project id."),
+      text: z.string().trim().min(1).max(1000).optional().describe("Today status note text. Omit to read the latest note."),
+    }),
+    positionals: ["project", "text"],
+    roles: ["any"],
+    surfaces: { tool: true, command: true },
+    writes: true,
+    execute: (input, by, { engine }) => {
+      if (input.text === undefined) {
+        return { project: input.project, note: engine.personNote(input.project), changed: false };
+      }
+      return engine.tellPerson(input.project, input.text, by);
+    },
+    format: ({ project, note, changed }) =>
+      note === null
+        ? `${project} has no Today status note.`
+        : `${changed ? "Updated" : "Latest"} Today note for ${project} (${note.author_label}): ${note.body}`,
   }),
   operation({
     name: "lead",

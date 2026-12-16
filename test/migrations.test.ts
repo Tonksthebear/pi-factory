@@ -89,6 +89,7 @@ describe("MIGRATIONS", () => {
     expect(MIGRATIONS[74]).toMatch(/^CREATE TABLE task_amendments \(/);
     expect(MIGRATIONS[75]).toMatch(/^CREATE TABLE task_rework_links \(/);
     expect(MIGRATIONS[76]).toBe("ALTER TABLE gate_runs ADD COLUMN submitter_model_json TEXT");
+    expect(MIGRATIONS[77]).toMatch(/^CREATE TABLE project_person_notes \(/);
   });
 
   it("applies the rest to a database that has the first ones, and is idempotent", () => {
@@ -228,5 +229,49 @@ describe("the task lifecycle in the database", () => {
     ).toThrow(/UNIQUE/);
     expect(store.completeRoleSwap("swap_1", "t2", [])).toBe(true);
     expect(() => store.db.prepare("UPDATE role_swaps SET status = 'pending' WHERE id = 'swap_1'").run()).toThrow(/illegal role_swap status transition/);
+  });
+
+  it("applies migration 77 (project_person_notes) on an existing pre-77 database and replaces one note per project", () => {
+    const db = openDatabase(":memory:");
+    // Anchor at fixed forward index 77 (all migrations 0..76 applied first).
+    migrate(db, MIGRATIONS.slice(0, 77));
+    expect(
+      db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'project_person_notes'").get(),
+    ).toBeUndefined();
+
+    // Now apply full MIGRATIONS including index 77.
+    migrate(db, MIGRATIONS);
+    expect(
+      db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'project_person_notes'").get(),
+    ).toBeDefined();
+
+    let now = 1_700_000_000_000;
+    const store = new Store({ database: () => db, migrate }, () => now);
+    store.insertProject({ id: "pif", repoPath: "/tmp/pif", keyPrefix: "PIF", defaultPipelineJson: null });
+
+    const first = store.setProjectPersonNote("pif", {
+      authorThreadId: "del-1",
+      authorLabel: "delegate (del-1)",
+      body: "Initial status update.",
+    });
+    expect(first).toEqual({
+      project: "pif",
+      author_thread_id: "del-1",
+      author_label: "delegate (del-1)",
+      body: "Initial status update.",
+      updated_at: 1_700_000_000_000,
+    });
+
+    now += 60_000;
+    const second = store.setProjectPersonNote("pif", {
+      authorThreadId: "del-2",
+      authorLabel: "delegate (del-2)",
+      body: "Replaced with newer status.",
+    });
+    expect(second.body).toBe("Replaced with newer status.");
+    expect(second.author_thread_id).toBe("del-2");
+    expect(second.updated_at).toBe(1_700_000_060_000);
+    expect(store.listProjectPersonNotes()).toHaveLength(1);
+    expect(store.projectPersonNote("pif")).toEqual(second);
   });
 });

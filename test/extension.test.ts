@@ -145,7 +145,7 @@ describe("src/extension/index.ts Pi ExtensionAPI entry point and role parity", (
       expect([...mock.commands.keys()]).toEqual(["factory"]);
       const factoryCmd = mock.commands.get("factory")!;
       const completionValues = (factoryCmd.getArgumentCompletions!("") as { value: string }[]).map((item) => item.value);
-      const registryCommandCompletions = completionValues.filter((name) => !["board", "answer", "swap", "help"].includes(name));
+      const registryCommandCompletions = completionValues.filter((name) => !["dashboard", "board", "ui", "answer", "swap", "help"].includes(name));
 
       const gaps = registrationGaps(
         OPERATIONS,

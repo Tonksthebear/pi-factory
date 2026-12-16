@@ -41,7 +41,24 @@ import {
   resolveProtectedWriteSubpaths,
   SandboxUnavailableError,
 } from "./sandbox.js";
-import type { AgentTool, AgentsHost, ProtectedPathRuleSet, ProviderModels, ProvidersHost, StopIfIdleResult, ThreadConfig, ThreadSpec, ThreadStatus, ThreadsHost, ThreadUsage } from "./types.js";
+import { readDurableThreadTranscript, subscribeDurableThread, toThreadUsage } from "./thread-transcript.js";
+import type {
+  AgentTool,
+  AgentsHost,
+  ProtectedPathRuleSet,
+  ProviderModels,
+  ProvidersHost,
+  ReadThreadTranscriptOptions,
+  StopIfIdleResult,
+  ThreadConfig,
+  ThreadSpec,
+  ThreadStatus,
+  ThreadsHost,
+  ThreadSubscriptionHandle,
+  ThreadTranscript,
+  ThreadTranscriptUpdate,
+  ThreadUsage,
+} from "./types.js";
 
 /** The extension that carries the Factory's agent tools; reinstalled under this name when a tool is registered. */
 const FACTORY_EXTENSION = "pi-factory";
@@ -278,6 +295,7 @@ export class PiDurableThreads implements ThreadsHost, AgentsHost, ProvidersHost 
   readonly #heldThreads = new Map<string, HoldEntry>();
   readonly #idleListeners = new Set<(threadId: string) => void | Promise<void>>();
   readonly #pendingIdle = new Set<Promise<void>>();
+  readonly #threadSubscriptions = new Set<() => void>();
   readonly #context: Context = BACKGROUND_CONTEXT;
   #closed = false;
   #threadEnv: ((threadId: string) => Record<string, string> | undefined) | undefined;
@@ -572,20 +590,41 @@ export class PiDurableThreads implements ThreadsHost, AgentsHost, ProvidersHost 
     const id = toConversationId(threadId);
     if (id === null) return null;
     const usage = await this.harness.snapshot(UsageDoc, id, this.#context);
-    if (usage === undefined) return null;
-    const byModel: ThreadUsage["byModel"] = {};
-    let totalTokens = 0;
-    let cost = 0;
-    for (const [model, entry] of Object.entries(usage.models)) {
-      byModel[model] = { totalTokens: entry.totalTokens, cost: entry.cost.total };
-      totalTokens += entry.totalTokens;
-      cost += entry.cost.total;
-    }
-    for (const entry of Object.values(usage.tools)) {
-      totalTokens += entry.totalTokens;
-      cost += entry.cost.total;
-    }
-    return { totalTokens, cost, byModel };
+    return toThreadUsage(usage);
+  }
+
+  async readThreadTranscript(threadId: string, options: ReadThreadTranscriptOptions = {}): Promise<ThreadTranscript | null> {
+    const id = toConversationId(threadId);
+    if (id === null) return null;
+    return readDurableThreadTranscript(
+      this.harness,
+      this.#context,
+      threadId,
+      id,
+      async (cid) => (await this.harness.snapshot(ThreadConfigDoc, cid, this.#context))?.permissionMode ?? null,
+      options,
+    );
+  }
+
+  async subscribeThread(
+    threadId: string,
+    onUpdate: (update: ThreadTranscriptUpdate) => void,
+    options: ReadThreadTranscriptOptions = {},
+  ): Promise<ThreadSubscriptionHandle | null> {
+    const id = toConversationId(threadId);
+    if (id === null) return null;
+    return subscribeDurableThread(
+      this.harness,
+      this.#context,
+      threadId,
+      id,
+      async (cid) => (await this.harness.snapshot(ThreadConfigDoc, cid, this.#context))?.permissionMode ?? null,
+      onUpdate,
+      options,
+      () => this.#closed,
+      (unsub) => this.#threadSubscriptions.add(unsub),
+      (unsub) => this.#threadSubscriptions.delete(unsub),
+    );
   }
 
   async stop(threadId: string): Promise<void> {
@@ -654,6 +693,8 @@ export class PiDurableThreads implements ThreadsHost, AgentsHost, ProvidersHost 
 
   async close(): Promise<void> {
     this.#closed = true;
+    for (const unsubscribe of [...this.#threadSubscriptions]) unsubscribe();
+    this.#threadSubscriptions.clear();
     for (const entry of this.#heldThreads.values()) entry.gate.release();
     this.#heldThreads.clear();
     await this.harness.close(this.#context);

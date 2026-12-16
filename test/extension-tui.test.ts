@@ -1,7 +1,7 @@
 // Tests for interactive pi-tui views: persistent status footer, ctx.ui.custom() task board overlay
 // (including viewport scrolling and stale-request cancellation), ctx.ui.select() open-card answer modal
 // (including Esc cancellation on optional note), and quick swap-thread model picker.
-import { visibleWidth as piVisibleWidth } from "@earendil-works/pi-tui";
+import { stripTerminalSequences, visibleWidth as piVisibleWidth } from "@earendil-works/pi-tui";
 import { describe, expect, it } from "vitest";
 import type { Engine, TaskDetail } from "../src/engine/engine";
 import {
@@ -662,9 +662,71 @@ describe("ctx.ui.select() open-card answer modal and quick swap-thread picker", 
     expect(joined).not.toContain("No active tasks.");
   });
 
-  it("renders full-width rounded box frames via Pi overlayOptions at 80 and 140 cols with theme hierarchy and ANSI-safe widths", async () => {
-    const ansiRegex = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
-    const strip = (s: string) => s.replace(ansiRegex, "");
+function expectActiveBackgroundAcrossLine(
+  line: string,
+  expectedInteriorBg: string,
+  expectedBorderBg: string = expectedInteriorBg,
+): void {
+  const sgrPattern = /\x1b\[([0-9;]*)m/g;
+  let activeBg: string | null = null;
+  let cursor = 0;
+  let visibleChars = 0;
+  const plain = stripTerminalSequences(line);
+  const totalVisible = plain.length;
+
+  const checkChunk = (chunk: string) => {
+    for (const ch of chunk) {
+      const isBorderEdge =
+        (visibleChars === 0 && (ch === "│" || ch === "╭" || ch === "├" || ch === "╰")) ||
+        (visibleChars === totalVisible - 1 && (ch === "│" || ch === "╮" || ch === "┤" || ch === "╯"));
+      const expected = isBorderEdge ? expectedBorderBg : expectedInteriorBg;
+      expect(activeBg).toBe(expected);
+      visibleChars += 1;
+    }
+  };
+
+  for (const match of line.matchAll(sgrPattern)) {
+    const start = match.index!;
+    if (start > cursor) {
+      checkChunk(line.slice(cursor, start));
+    }
+    const rawParams = match[1]!;
+    if (rawParams === "") {
+      activeBg = null;
+    } else {
+      const params = rawParams.split(";").map((p) => (p === "" ? 0 : Number(p)));
+      for (let i = 0; i < params.length; i += 1) {
+        const n = params[i]!;
+        if (n === 0 || n === 49) {
+          activeBg = null;
+        } else if (n === 48) {
+          const mode = params[i + 1];
+          if (mode === 5) {
+            activeBg = `48;5;${params[i + 2]}`;
+            i += 2;
+          } else if (mode === 2) {
+            activeBg = `48;2;${params[i + 2]};${params[i + 3]};${params[i + 4]}`;
+            i += 4;
+          }
+        } else if (n === 38) {
+          const mode = params[i + 1];
+          if (mode === 5) i += 2;
+          else if (mode === 2) i += 4;
+        } else if ((n >= 40 && n <= 47) || (n >= 100 && n <= 107)) {
+          activeBg = String(n);
+        }
+      }
+    }
+    cursor = start + match[0].length;
+  }
+  if (cursor < line.length) {
+    checkChunk(line.slice(cursor));
+  }
+  expect(visibleChars).toBe(totalVisible);
+  expect(activeBg).toBeNull();
+}
+
+  it("renders centered modal frames via Pi overlayOptions with theme.bg opaque panel at 80 and 140 cols, hierarchy, and ANSI-safe widths", async () => {
     const mockTheme = {
       fg: (color: string, text: string) => {
         const codes: Record<string, string> = {
@@ -680,6 +742,13 @@ describe("ctx.ui.select() open-card answer modal and quick swap-thread picker", 
         };
         return `\x1b[${codes[color] ?? "37"}m${text}\x1b[39m`;
       },
+      bg: (color: string, text: string) => {
+        const codes: Record<string, string> = {
+          toolPendingBg: "48;5;236",
+          selectedBg: "48;5;24",
+        };
+        return `\x1b[${codes[color] ?? "48;5;236"}m${text}\x1b[49m`;
+      },
       bold: (text: string) => `\x1b[1m${text}\x1b[22m`,
     };
 
@@ -687,6 +756,14 @@ describe("ctx.ui.select() open-card answer modal and quick swap-thread picker", 
       makeTask({ key: "PIF-1", seq: 1, phase: "building", title: "Active task", pipeline_id: "default" }),
       makeTask({ key: "PIF-2", seq: 2, phase: "done", title: "Completed task", worker_thread_id: null }),
       makeTask({ key: "PIF-3", seq: 3, phase: "cancelled", title: "Cancelled task", paused: 1, worker_thread_id: null }),
+      // Include an ANSI reset inside the title to verify paintBg re-applies background across content and trailing padding.
+      makeTask({
+        key: "PIF-4",
+        seq: 4,
+        phase: "queued",
+        title: "Reset\x1b[0m test title with trailing padding",
+        worker_thread_id: null,
+      }),
     ];
     const dataSource = makeDataSource({
       tasks,
@@ -704,7 +781,7 @@ describe("ctx.ui.select() open-card answer modal and quick swap-thread picker", 
           capturedOptions = customOptions;
           let result: any;
           const comp = await factory({ requestRender: () => {} }, mockTheme, {}, (r: any) => (result = r));
-          comp.handleInput("4"); // all filter so building, done, and cancelled rows are all rendered
+          comp.handleInput("4"); // all filter so building, done, cancelled, and queued rows are all rendered
           lines80 = comp.render(80);
           lines140 = comp.render(140);
           comp.handleInput("q");
@@ -715,14 +792,20 @@ describe("ctx.ui.select() open-card answer modal and quick swap-thread picker", 
 
     await openTaskBoardOverlay(ctx, dataSource, { maxHeight: 24 });
     expect(capturedOptions?.overlay).toBe(true);
-    expect(capturedOptions?.overlayOptions?.width).toBe("100%");
+    expect(capturedOptions?.overlayOptions).toEqual({
+      anchor: "center",
+      width: "90%",
+      minWidth: 80,
+      maxHeight: "85%",
+      margin: { top: 1, bottom: 1 },
+    });
 
     for (const [width, rendered] of [
       [80, lines80],
       [140, lines140],
     ] as const) {
-      expect(rendered.length).toBeGreaterThanOrEqual(7);
-      const stripped = rendered.map(strip);
+      expect(rendered.length).toBeGreaterThanOrEqual(16); // top + at least 14 interior rows + bottom
+      const stripped = rendered.map(stripTerminalSequences);
       expect(stripped[0]!.startsWith("╭─")).toBe(true);
       expect(stripped[0]!.endsWith("─╮")).toBe(true);
       expect(stripped.at(-1)!.startsWith("╰")).toBe(true);
@@ -730,6 +813,14 @@ describe("ctx.ui.select() open-card answer modal and quick swap-thread picker", 
       expect(stripped.some((line) => line.startsWith("├") && line.endsWith("┤"))).toBe(true);
       for (const line of rendered) {
         expect(piVisibleWidth(line)).toBe(width);
+        const plain = stripTerminalSequences(line);
+        if (plain.includes("> PIF-1 [building]")) {
+          // Selected task row paints interior with selectedBg and borders with toolPendingBg.
+          expectActiveBackgroundAcrossLine(line, "48;5;24", "48;5;236");
+        } else {
+          // Every other row (including borders, content, padding, and post-reset cells) stays on toolPendingBg.
+          expectActiveBackgroundAcrossLine(line, "48;5;236");
+        }
       }
       // Verify theme ANSI styling is actually applied for borders, active tab, phase badges, and cards.
       const rawJoined = rendered.join("\n");
@@ -738,7 +829,145 @@ describe("ctx.ui.select() open-card answer modal and quick swap-thread picker", 
       expect(rawJoined).toContain("\x1b[32m"); // success (done phase)
       expect(rawJoined).toContain("\x1b[31m"); // error (cancelled phase)
       expect(rawJoined).toContain("\x1b[33m"); // warning (paused / open cards)
+      expect(rawJoined).toContain("\x1b[37m"); // text
       expect(rawJoined).toContain("\x1b[1m"); // bold
+    }
+  });
+
+  it("enforces minimum interior height on empty tabs, fits within Pi's height limit on ultra-short terminals (80x9, 80x8), and safely falls back when theme.bg is unavailable", async () => {
+    const lightTheme = {
+      fg: (color: string, text: string) => {
+        const codes: Record<string, string> = {
+          accent: "38;5;91",
+          borderAccent: "38;5;98",
+          borderMuted: "38;5;247",
+          success: "38;5;29",
+          warning: "38;5;136",
+          error: "38;5;160",
+          muted: "38;5;242",
+          dim: "38;5;245",
+          text: "38;5;236",
+        };
+        return `\x1b[${codes[color] ?? "38;5;236"}m${text}\x1b[39m`;
+      },
+      bg: (color: string, text: string) => {
+        const codes: Record<string, string> = {
+          toolPendingBg: "48;5;254",
+          selectedBg: "48;5;153",
+        };
+        return `\x1b[${codes[color] ?? "48;5;254"}m${text}\x1b[49m`;
+      },
+      bold: (text: string) => `\x1b[1m${text}\x1b[22m`,
+    };
+    const fgOnlyTheme = {
+      fg: (color: string, text: string) => `\x1b[36m${text}\x1b[39m`,
+      bold: (text: string) => `\x1b[1m${text}\x1b[22m`,
+    };
+
+    const emptyDataSource = makeDataSource({ tasks: [], cards: [] });
+    const singleTaskDataSource = makeDataSource({
+      tasks: [makeTask({ key: "PIF-1", phase: "building", title: "Visible on short terminal" })],
+      cards: [],
+    });
+
+    const runBoard = async (
+      dataSource: FactoryDataSource,
+      rows: number,
+      width: number,
+      theme: unknown,
+    ): Promise<string[]> => {
+      let out: string[] = [];
+      const ctx = {
+        hasUI: true,
+        ui: {
+          notify: () => {},
+          custom: async (factory: any) => {
+            let result: any;
+            const comp = await factory({ requestRender: () => {}, terminal: { rows } }, theme, {}, (r: any) => (result = r));
+            out = comp.render(width);
+            comp.handleInput("q");
+            return result;
+          },
+        },
+      } as any;
+      await openTaskBoardOverlay(ctx, dataSource);
+      return out;
+    };
+
+    const empty80x24 = await runBoard(emptyDataSource, 24, 80, lightTheme);
+    const empty140x40 = await runBoard(emptyDataSource, 40, 140, lightTheme);
+    const emptyShort12 = await runBoard(emptyDataSource, 12, 80, undefined);
+    const short80x9 = await runBoard(singleTaskDataSource, 9, 80, lightTheme);
+    const short80x8 = await runBoard(singleTaskDataSource, 8, 80, lightTheme);
+    const short80x4 = await runBoard(singleTaskDataSource, 4, 80, lightTheme);
+    const fgOnlyLines = await runBoard(emptyDataSource, 24, 80, fgOnlyTheme);
+
+    // At 80x24 and 140x40, empty tab pads interior rows to at least 14 interior lines (16 total with borders).
+    for (const [width, lines] of [
+      [80, empty80x24],
+      [140, empty140x40],
+    ] as const) {
+      expect(lines.length).toBeGreaterThanOrEqual(16);
+      const interior = lines.slice(1, -1);
+      expect(interior.length).toBeGreaterThanOrEqual(14);
+      const stripped = lines.map(stripTerminalSequences);
+      expect(stripped.join("\n")).toContain("No active tasks.");
+      // Blank padded rows exist inside the │ ... │ frame.
+      const blankPadded = stripped.filter((line) => /^│\s+│$/.test(line));
+      expect(blankPadded.length).toBeGreaterThanOrEqual(7);
+      for (const line of lines) {
+        expect(piVisibleWidth(line)).toBe(width);
+        expectActiveBackgroundAcrossLine(line, "48;5;254");
+      }
+    }
+
+    // On a 12-row terminal, height scales down within Pi's 10-row limit without clipping frame.
+    expect(emptyShort12.length).toBeLessThanOrEqual(10);
+    expect(emptyShort12[0]!.startsWith("╭─")).toBe(true);
+    expect(emptyShort12.at(-1)!.startsWith("╰")).toBe(true);
+    expect(emptyShort12.join("\n")).toContain("No active tasks.");
+    for (const line of emptyShort12) {
+      expect(piVisibleWidth(line)).toBe(80);
+      expect(line).not.toContain("\x1b");
+    }
+
+    // At 80x9 (Pi allows 7 rows) and 80x8 (Pi allows 6 rows), bottom border, task row, and help stay visible.
+    for (const [piLimit, lines] of [
+      [7, short80x9],
+      [6, short80x8],
+    ] as const) {
+      expect(lines.length).toBeLessThanOrEqual(piLimit);
+      const stripped = lines.map(stripTerminalSequences);
+      expect(stripped[0]!.startsWith("╭─")).toBe(true);
+      expect(stripped.at(-1)!.startsWith("╰")).toBe(true);
+      expect(stripped.at(-1)!.endsWith("╯")).toBe(true);
+      expect(stripped.join("\n")).toContain("> PIF-1 [building] Visible on short terminal");
+      expect(stripped.join("\n")).toContain("q: close");
+      for (const line of lines) {
+        expect(piVisibleWidth(line)).toBe(80);
+        const plain = stripTerminalSequences(line);
+        if (plain.includes("> PIF-1 [building]")) {
+          expectActiveBackgroundAcrossLine(line, "48;5;153", "48;5;254");
+        } else {
+          expectActiveBackgroundAcrossLine(line, "48;5;254");
+        }
+      }
+    }
+
+    // At 80x4 (Pi allows 2 rows), top and bottom borders stay visible without overflowing.
+    expect(short80x4).toHaveLength(2);
+    expect(stripTerminalSequences(short80x4[0]!).startsWith("╭─")).toBe(true);
+    expect(stripTerminalSequences(short80x4[1]!).startsWith("╰")).toBe(true);
+    for (const line of short80x4) {
+      expect(piVisibleWidth(line)).toBe(80);
+      expectActiveBackgroundAcrossLine(line, "48;5;254");
+    }
+
+    // When theme provides fg/bold but no bg, it renders cleanly without throwing or emitting bg codes.
+    expect(fgOnlyLines.length).toBeGreaterThanOrEqual(16);
+    for (const line of fgOnlyLines) {
+      expect(piVisibleWidth(line)).toBe(80);
+      expect(line).not.toContain("\x1b[49m");
     }
   });
 

@@ -35,7 +35,12 @@ export function createMessaging(deps: MessagingDeps) {
   };
 
   /** Deliver guidance to a task's active worker via pi.inbox without resetting task phase or active gate state. */
-  const steer = (key: string, text: string, by: Actor): { key: string; threadId: string; phase: TaskPhase } => {
+  const steer = (
+    key: string,
+    text: string,
+    by: Actor,
+    expectedThreadId?: string,
+  ): { key: string; threadId: string; phase: TaskPhase } => {
     assertVouched(by, `Steering ${key}`);
     const trimmed = text.trim();
     if (trimmed === "") throw new FactoryError("Give a message to steer the worker.");
@@ -43,6 +48,11 @@ export function createMessaging(deps: MessagingDeps) {
       const task = loadTask(key);
       if (ENDED.includes(task.phase)) throw new FactoryError(`${task.key} is ${task.phase} and cannot be steered.`);
       if (task.worker_thread_id === null) throw new FactoryError(`${task.key} has no active worker thread yet.`);
+      if (expectedThreadId !== undefined && task.worker_thread_id !== expectedThreadId) {
+        throw new FactoryError(
+          `Thread ${expectedThreadId} is no longer ${task.key}'s active worker (current worker: ${task.worker_thread_id}).`,
+        );
+      }
       message(task.key, task.worker_thread_id, `[Factory steer from ${actorWords(by)}]\n${trimmed}`, "worker");
       event(task.key, "steered", actorWords(by), trimmed);
       return { key: task.key, threadId: task.worker_thread_id, phase: task.phase };
@@ -50,7 +60,12 @@ export function createMessaging(deps: MessagingDeps) {
   };
 
   /** Deliver a message to a task or goal's orchestrator thread via pi.inbox without resetting task or gate state. */
-  const messageOrchestrator = (key: string, text: string, by: Actor): { key: string; threadId: string; phase: TaskPhase } => {
+  const messageOrchestrator = (
+    key: string,
+    text: string,
+    by: Actor,
+    expectedThreadId?: string,
+  ): { key: string; threadId: string; phase: TaskPhase } => {
     assertVouched(by, `Messaging ${key}`);
     const trimmed = text.trim();
     if (trimmed === "") throw new FactoryError("Give a message to send to the orchestrator.");
@@ -59,6 +74,11 @@ export function createMessaging(deps: MessagingDeps) {
       if (ENDED.includes(task.phase)) throw new FactoryError(`${task.key} is ${task.phase} and cannot be messaged.`);
       const orchestrator = effectiveOrchestrator(task);
       if (orchestrator === null) throw new FactoryError(`${task.key} has no orchestrator thread.`);
+      if (expectedThreadId !== undefined && orchestrator !== expectedThreadId) {
+        throw new FactoryError(
+          `Thread ${expectedThreadId} is no longer ${task.key}'s active orchestrator (current orchestrator: ${orchestrator}).`,
+        );
+      }
       message(task.key, orchestrator, `[Factory message from ${actorWords(by)}]\n${trimmed}`, "orchestrator");
       event(task.key, "message", actorWords(by), trimmed);
       return { key: task.key, threadId: orchestrator, phase: task.phase };
@@ -141,6 +161,9 @@ export function createMessaging(deps: MessagingDeps) {
 
     const taskKey = atomic(() => {
       const link = store.threadLink(target);
+      if (link !== null && link.retired === 1) {
+        throw new RetiredThreadError(target);
+      }
       const key = link?.task_key ?? null;
       store.insertThreadDelivery({
         requestId,

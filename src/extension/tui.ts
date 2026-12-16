@@ -3,30 +3,81 @@
 // - Interactive task board overlay (`ctx.ui.custom`) with viewport scroll window and stale-request cancellation
 // - Open-card answer modal (`ctx.ui.select`)
 // - Quick `swap-thread` model picker (`ctx.ui.select`)
-import type { ExtensionContext, ExtensionUIContext, ThemeColor } from "@earendil-works/pi-coding-agent";
-import { stripTerminalSequences, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+import type { ExtensionContext, ExtensionUIContext, ThemeBg, ThemeColor } from "@earendil-works/pi-coding-agent";
+import { isKeyRelease, Key, matchesKey, visibleWidth } from "@earendil-works/pi-tui";
 import { cardHolderLabel } from "../engine/delegation.js";
-import type { TaskDetail } from "../engine/engine.js";
-import type { FactoryEvent, ProviderModels } from "../host/types.js";
-import type { CardRow, TaskRow } from "../store/store.js";
+import type { AgentThreadSummary, TaskDetail, ThreadTranscriptSnapshot } from "../engine/engine.js";
+import type {
+  FactoryEvent,
+  ProviderModels,
+  ReadThreadTranscriptOptions,
+  ThreadTranscriptUpdate,
+} from "../host/types.js";
+import type { CardRow, ProjectDelegateRow, ProjectPersonNoteRow, ProjectRow, SwapRole, TaskRow } from "../store/store.js";
+import type {
+  ThreadViewerSubscribeOptions,
+  ThreadViewerSubscriptionFailed,
+  ThreadViewerSubscriptionResult,
+} from "./thread-viewer.js";
+import {
+  createModalFrame,
+  DEFAULT_MODAL_OVERLAY_OPTIONS,
+  isInteractiveTui,
+  PANEL_BG,
+  resolveModalViewportHeight,
+  SELECTED_BG,
+  truncateLine,
+} from "./tui-frame.js";
 import { parseCardOptions, type FactoryUiState, type TaskBoardFilter } from "./watch.js";
 
 export const FACTORY_STATUS_KEY = "pi-factory";
+
+export interface DashboardMeta {
+  projects: ProjectRow[];
+  delegates: ProjectDelegateRow[];
+  notes: ProjectPersonNoteRow[];
+  threads: AgentThreadSummary[];
+  taskActivityStarts?: Record<string, number>;
+}
 
 export interface FactoryDataSource {
   listTasks(): Promise<TaskRow[]>;
   getTask(key: string): Promise<TaskDetail>;
   listCards(filter?: { taskKey?: string; status?: "open" | "answered" | "cancelled" }): Promise<CardRow[]>;
   listProviders(): Promise<ProviderModels[]>;
+  loadDashboardMeta?(): Promise<DashboardMeta>;
   recentEvents(taskKey?: string): FactoryEvent[];
+  subscribeEvents?(onEvent: (event: FactoryEvent) => void): () => void;
   decideCard(input: { card: string; option: string; note?: string }): Promise<string>;
-  swapThread(input: { task: string; provider: string; model: string; reason: string }): Promise<string>;
+  swapThread(input: {
+    thread?: string;
+    task?: string;
+    role?: SwapRole;
+    project?: string;
+    provider: string;
+    model: string;
+    reason: string;
+  }): Promise<string>;
+  pauseTask?(input: { key: string }): Promise<string>;
+  resumeTask?(input: { key: string }): Promise<string>;
+  createTask?(input: { project: string; title: string; brief: string }): Promise<string>;
+  createTicket?(input: { project: string; request: string }): Promise<string>;
+  readThreadTranscript?(threadId: string, options?: ReadThreadTranscriptOptions): Promise<ThreadTranscriptSnapshot>;
+  subscribeThread?(
+    threadId: string,
+    onUpdate: (update: ThreadTranscriptUpdate) => void,
+    options?: ThreadViewerSubscribeOptions,
+  ): Promise<ThreadViewerSubscriptionResult | ThreadViewerSubscriptionFailed>;
+  steerTask?(input: { key: string; text: string; thread?: string }): Promise<string>;
+  messageOrchestrator?(input: { key: string; text: string; thread?: string }): Promise<string>;
+  tellThread?(input: { thread: string; text: string }): Promise<string>;
 }
 
 export type TaskBoardAction =
   | { action: "close" }
   | { action: "answer-card"; taskKey: string | null }
-  | { action: "swap-thread"; taskKey: string | null };
+  | { action: "swap-thread"; taskKey: string | null }
+  | { action: "view-thread"; taskKey: string | null };
 
 export interface TaskBoardOptions {
   initialState?: Partial<Pick<FactoryUiState, "filter" | "selectedTaskKey" | "detailOpen">>;
@@ -39,6 +90,8 @@ const ACTIVE_PHASES = new Set(["shaping", "building", "gating", "merging"]);
 const QUEUED_PHASES = new Set(["drafting", "queued"]);
 const DONE_PHASES = new Set(["done", "cancelled"]);
 const FILTER_ORDER: readonly TaskBoardFilter[] = ["active", "queued", "done", "all"];
+const MIN_INTERIOR_HEIGHT = 14;
+const MIN_BOARD_HEIGHT = MIN_INTERIOR_HEIGHT + 2;
 
 /** Order tasks as a goal tree: each parent goal is immediately followed by its child tasks. */
 export function orderTaskTree(tasks: readonly TaskRow[]): { task: TaskRow; depth: number }[] {
@@ -85,49 +138,6 @@ export function filterTasks(tasks: readonly TaskRow[], filter: TaskBoardFilter):
   return filterTaskTree(tasks, filter).map((entry) => entry.task);
 }
 
-function truncateLine(text: string, width: number): string {
-  if (width <= 0) return "";
-  const truncated = truncateToWidth(text, width, "…");
-  return text.includes("\x1b") ? truncated : stripTerminalSequences(truncated);
-}
-
-interface SafeTheme {
-  readonly enabled: boolean;
-  fg(color: ThemeColor, text: string): string;
-  bold(text: string): string;
-}
-
-function createSafeTheme(rawTheme: unknown): SafeTheme {
-  const candidate = rawTheme as { fg?: unknown; bold?: unknown } | null | undefined;
-  const fgFn =
-    typeof candidate?.fg === "function"
-      ? (candidate.fg as (color: ThemeColor, text: string) => string).bind(candidate)
-      : null;
-  const boldFn =
-    typeof candidate?.bold === "function"
-      ? (candidate.bold as (text: string) => string).bind(candidate)
-      : null;
-  return {
-    enabled: fgFn !== null || boldFn !== null,
-    fg(color: ThemeColor, text: string): string {
-      if (!fgFn || text.length === 0) return text;
-      try {
-        return fgFn(color, text);
-      } catch {
-        return text;
-      }
-    },
-    bold(text: string): string {
-      if (!boldFn || text.length === 0) return text;
-      try {
-        return boldFn(text);
-      } catch {
-        return text;
-      }
-    },
-  };
-}
-
 function phaseThemeColor(phase: string): ThemeColor {
   if (phase === "done") return "success";
   if (ACTIVE_PHASES.has(phase)) return "accent";
@@ -135,17 +145,23 @@ function phaseThemeColor(phase: string): ThemeColor {
   return "muted";
 }
 
-function buildHelpLines(detailOpen: boolean, innerWidth: number): string[] {
+function buildHelpLines(detailOpen: boolean, innerWidth: number, compactSingleLine = false): string[] {
   const singleLine = detailOpen
-    ? "j/k: select  J/K,[/]: scroll  1-4/Tab: filter  Enter: details  c: card  s: swap  r: refresh  q/Esc: close"
-    : "j/k: select  1-4/Tab: filter  Enter: details  c: card  s: swap  r: refresh  q/Esc: close";
+    ? "j/k: select  J/K,[/]: scroll  1-4/Tab: filter  Enter: details  t: thread  c: card  s: swap  r: refresh  q/Esc: close"
+    : "j/k: select  1-4/Tab: filter  Enter: details  t: thread  c: card  s: swap  r: refresh  q/Esc: close";
   if (innerWidth >= 92 && visibleWidth(singleLine) <= innerWidth) {
     return [singleLine];
+  }
+  if (compactSingleLine) {
+    const compact = detailOpen
+      ? "j/k: sel  J/K: scr  Tab: tab  Enter: det  t: thread  c: card  s: swap  q"
+      : "j/k: sel  Tab: tab  Enter: det  t: thread  c: card  s: swap  q: close";
+    return [truncateLine(compact, innerWidth)];
   }
   const line1 = detailOpen
     ? "j/k: select  J/K,[/]: scroll  1-4/Tab: filter  Enter: details"
     : "j/k: select  1-4/Tab: filter  Enter: details";
-  const line2 = "c: card  s: swap  r: refresh  q/Esc: close";
+  const line2 = "t: thread  c: card  s: swap  r: refresh  q/Esc: close";
   return [truncateLine(line1, innerWidth), truncateLine(line2, innerWidth)];
 }
 
@@ -188,11 +204,11 @@ export function clearFactoryStatus(ui: Pick<ExtensionUIContext, "setStatus">): v
  * or `swap-thread` model picker.
  */
 export async function openTaskBoardOverlay(
-  ctx: Pick<ExtensionContext, "ui" | "hasUI">,
+  ctx: Pick<ExtensionContext, "ui" | "hasUI"> & { mode?: ExtensionContext["mode"] },
   dataSource: FactoryDataSource,
   options: TaskBoardOptions = {},
 ): Promise<TaskBoardAction> {
-  if (!ctx.hasUI) {
+  if (!isInteractiveTui(ctx)) {
     ctx.ui.notify("Interactive task board requires an interactive Pi TUI session.", "warning");
     return { action: "close" };
   }
@@ -264,7 +280,8 @@ export async function openTaskBoardOverlay(
 
   const action = await ctx.ui.custom<TaskBoardAction>(
     (tui, rawTheme, _keybindings, done) => {
-      const theme = createSafeTheme(rawTheme);
+      const frame = createModalFrame(rawTheme);
+      const { theme, buildDivider, buildBottomBorder, buildBoxRow } = frame;
       const requestRender = () => {
         if (!closed && typeof (tui as { requestRender?: () => void }).requestRender === "function") {
           (tui as { requestRender: () => void }).requestRender();
@@ -338,97 +355,13 @@ export async function openTaskBoardOverlay(
           });
       };
 
-      const resolveViewportHeight = (): number => {
-        if (options.maxHeight !== undefined) return Math.max(8, options.maxHeight);
-        const terminalRows = (tui as { terminal?: { rows?: number } }).terminal?.rows;
-        if (typeof terminalRows === "number" && terminalRows > 0) {
-          if (terminalRows <= 16) return Math.min(terminalRows, Math.max(9, terminalRows - 2));
-          return Math.max(8, terminalRows - 4);
-        }
-        return 20;
-      };
+      const resolveViewportHeight = (): number => resolveModalViewportHeight(tui, options.maxHeight);
 
       const buildTopBorder = (safeWidth: number, openCardCount: number): string => {
-        if (safeWidth <= 1) return theme.fg("borderAccent", "─".repeat(safeWidth));
-        if (safeWidth === 2) return theme.fg("borderAccent", "╭╮");
-        if (safeWidth <= 6) return theme.fg("borderAccent", `╭${"─".repeat(safeWidth - 2)}╮`);
-
-        const titlePlain = "Factory Board";
-        const titleWidth = visibleWidth(titlePlain);
         const cardsPlain = `(${openCardCount} open ${openCardCount === 1 ? "card" : "cards"})`;
-        const cardsWidth = visibleWidth(cardsPlain);
-        const cardsStyled = theme.fg(openCardCount > 0 ? "warning" : "muted", cardsPlain);
-        const titleStyled = theme.bold(theme.fg("accent", titlePlain));
-
-        // ╭─ Factory Board ─── (N open cards) ─╮
-        const minWithCards = 2 + 1 + titleWidth + 1 + 1 + 1 + cardsWidth + 1 + 2;
-        if (safeWidth >= minWithCards) {
-          const fillLen = safeWidth - (2 + 1 + titleWidth + 1 + 1 + cardsWidth + 1 + 2);
-          return (
-            theme.fg("borderAccent", "╭─") +
-            ` ${titleStyled} ` +
-            theme.fg("borderAccent", "─".repeat(fillLen)) +
-            ` ${cardsStyled} ` +
-            theme.fg("borderAccent", "─╮")
-          );
-        }
-        // ╭─ <title> ─╮ (5 fixed chars for "╭─ " + " " + "╮", plus at least 1 dash)
-        const maxTitle = Math.max(1, safeWidth - 6);
-        const clippedTitle = truncateLine(titlePlain, maxTitle);
-        const fillLen = Math.max(0, safeWidth - (5 + visibleWidth(clippedTitle)));
-        return (
-          theme.fg("borderAccent", "╭─") +
-          ` ${theme.bold(theme.fg("accent", clippedTitle))} ` +
-          theme.fg("borderAccent", `${"─".repeat(fillLen)}╮`)
-        );
-      };
-
-      const buildDivider = (safeWidth: number, label?: string): string => {
-        if (safeWidth <= 1) return theme.fg("borderAccent", "─".repeat(safeWidth));
-        if (!label || safeWidth <= 6) {
-          return (
-            theme.fg("borderAccent", "├") +
-            theme.fg("borderMuted", "─".repeat(safeWidth - 2)) +
-            theme.fg("borderAccent", "┤")
-          );
-        }
-        // ├─ <label> ─┤
-        const maxLabel = Math.max(1, safeWidth - 6);
-        const clipped = truncateLine(label, maxLabel);
-        const fillLen = Math.max(0, safeWidth - (5 + visibleWidth(clipped)));
-        return (
-          theme.fg("borderAccent", "├─") +
-          ` ${theme.fg("warning", clipped)} ` +
-          theme.fg("borderMuted", "─".repeat(fillLen)) +
-          theme.fg("borderAccent", "┤")
-        );
-      };
-
-      const buildBottomBorder = (safeWidth: number): string => {
-        if (safeWidth <= 1) return theme.fg("borderAccent", "─".repeat(safeWidth));
-        return theme.fg("borderAccent", `╰${"─".repeat(safeWidth - 2)}╯`);
-      };
-
-      const buildBoxRow = (styledContent: string, safeWidth: number): string => {
-        const formatInner = (content: string, width: number): string => {
-          const fitted = truncateToWidth(content, width, "…", true);
-          return theme.enabled ? fitted : stripTerminalSequences(fitted);
-        };
-        if (safeWidth <= 2) return formatInner(styledContent, safeWidth);
-        if (safeWidth <= 4) {
-          const inner = safeWidth - 2;
-          return (
-            theme.fg("borderAccent", "│") +
-            formatInner(styledContent, inner) +
-            theme.fg("borderAccent", "│")
-          );
-        }
-        const innerWidth = safeWidth - 4;
-        return (
-          theme.fg("borderAccent", "│") +
-          ` ${formatInner(styledContent, innerWidth)} ` +
-          theme.fg("borderAccent", "│")
-        );
+        const cardsStyled =
+          openCardCount > 0 ? theme.bold(theme.fg("warning", cardsPlain)) : theme.fg("muted", cardsPlain);
+        return frame.buildTopBorder(safeWidth, "Factory Board", { plain: cardsPlain, styled: cardsStyled });
       };
 
       const buildDetailLines = (selected: TaskRow, safeWidth: number, innerWidth: number): string[] => {
@@ -441,9 +374,12 @@ export async function openTaskBoardOverlay(
           const pipelineLabel = detail.task.pipeline_id ?? detail.pipeline.id ?? "inline";
           lines.push(
             buildBoxRow(
-              truncateLine(
-                `Stage ${detail.task.stage_index + 1}/${detail.pipeline.stages.length}: ${detail.stage.label} (round ${detail.task.round}) · pipeline: ${pipelineLabel}`,
-                innerWidth,
+              theme.fg(
+                "text",
+                truncateLine(
+                  `Stage ${detail.task.stage_index + 1}/${detail.pipeline.stages.length}: ${detail.stage.label} (round ${detail.task.round}) · pipeline: ${pipelineLabel}`,
+                  innerWidth,
+                ),
               ),
               safeWidth,
             ),
@@ -451,31 +387,38 @@ export async function openTaskBoardOverlay(
           if (detail.task.priority !== 0) {
             lines.push(
               buildBoxRow(
-                truncateLine(
-                  `Priority: ${detail.task.priority > 0 ? `+${detail.task.priority}` : detail.task.priority}`,
-                  innerWidth,
+                theme.fg(
+                  "text",
+                  truncateLine(
+                    `Priority: ${detail.task.priority > 0 ? `+${detail.task.priority}` : detail.task.priority}`,
+                    innerWidth,
+                  ),
                 ),
                 safeWidth,
               ),
             );
           }
           if (detail.task.parent_key !== null) {
-            lines.push(buildBoxRow(truncateLine(`Parent goal: ${detail.task.parent_key}`, innerWidth), safeWidth));
+            lines.push(
+              buildBoxRow(theme.fg("text", truncateLine(`Parent goal: ${detail.task.parent_key}`, innerWidth)), safeWidth),
+            );
           }
           const deps = JSON.parse(detail.task.depends_on_json || "[]") as string[];
           if (deps.length > 0) {
-            lines.push(buildBoxRow(truncateLine(`Depends on: ${deps.join(", ")}`, innerWidth), safeWidth));
+            lines.push(
+              buildBoxRow(theme.fg("text", truncateLine(`Depends on: ${deps.join(", ")}`, innerWidth)), safeWidth),
+            );
           }
           if (detail.task.request !== null) {
             lines.push(
               buildBoxRow(
-                truncateLine(`Request: ${detail.task.request.split(/\r?\n/)[0] ?? ""}`, innerWidth),
+                theme.fg("text", truncateLine(`Request: ${detail.task.request.split(/\r?\n/)[0] ?? ""}`, innerWidth)),
                 safeWidth,
               ),
             );
           }
           if (detail.task.branch) {
-            lines.push(buildBoxRow(truncateLine(`Branch: ${detail.task.branch}`, innerWidth), safeWidth));
+            lines.push(buildBoxRow(theme.fg("text", truncateLine(`Branch: ${detail.task.branch}`, innerWidth)), safeWidth));
           }
           if (detail.children.length > 0) {
             const doneCount = detail.children.filter((c) => c.phase === "done").length;
@@ -490,7 +433,10 @@ export async function openTaskBoardOverlay(
               const childPaused = child.paused === 1 ? " · paused" : "";
               lines.push(
                 buildBoxRow(
-                  truncateLine(`  └─ ${child.key} [${child.phase}${childPaused}] ${child.title}${childPipe}`, innerWidth),
+                  theme.fg(
+                    "text",
+                    truncateLine(`  └─ ${child.key} [${child.phase}${childPaused}] ${child.title}${childPipe}`, innerWidth),
+                  ),
                   safeWidth,
                 ),
               );
@@ -498,12 +444,12 @@ export async function openTaskBoardOverlay(
           }
           const taskOpenCards = detail.cards.filter((card) => card.status === "open");
           if (taskOpenCards.length > 0) {
-            lines.push(buildBoxRow(theme.fg("warning", "Open cards:"), safeWidth));
+            lines.push(buildBoxRow(theme.bold(theme.fg("warning", "Open cards:")), safeWidth));
             for (const card of taskOpenCards) {
               const holder = cardHolderLabel(card);
               lines.push(
                 buildBoxRow(
-                  truncateLine(`  • ${card.id} [holder: ${holder}]: ${card.question}`, innerWidth),
+                  theme.fg("text", truncateLine(`  • ${card.id} [holder: ${holder}]: ${card.question}`, innerWidth)),
                   safeWidth,
                 ),
               );
@@ -526,7 +472,7 @@ export async function openTaskBoardOverlay(
                   ? theme.fg("error", runLine)
                   : run.status === "passed"
                     ? theme.fg("success", runLine)
-                    : runLine;
+                    : theme.fg("text", runLine);
               lines.push(buildBoxRow(runStyled, safeWidth));
             }
           }
@@ -534,7 +480,7 @@ export async function openTaskBoardOverlay(
           const pipePart = selected.pipeline_id ? `  Pipeline: ${selected.pipeline_id}` : "";
           lines.push(
             buildBoxRow(
-              truncateLine(`Phase: ${selected.phase} (round ${selected.round})${pipePart}`, innerWidth),
+              theme.fg("text", truncateLine(`Phase: ${selected.phase} (round ${selected.round})${pipePart}`, innerWidth)),
               safeWidth,
             ),
           );
@@ -543,7 +489,7 @@ export async function openTaskBoardOverlay(
         if (events.length > 0) {
           lines.push(buildBoxRow(theme.fg("muted", "Recent events:"), safeWidth));
           for (const ev of events) {
-            lines.push(buildBoxRow(truncateLine(`  • [${ev.kind}] ${ev.body}`, innerWidth), safeWidth));
+            lines.push(buildBoxRow(theme.fg("text", truncateLine(`  • [${ev.kind}] ${ev.body}`, innerWidth)), safeWidth));
           }
         }
         return lines;
@@ -593,7 +539,7 @@ export async function openTaskBoardOverlay(
 
         const markerStyled = isSelected ? theme.bold(theme.fg("accent", ">")) : " ";
         const indentStyled = indentPlain.length > 0 ? theme.fg("dim", indentPlain) : "";
-        const keyStyled = isSelected ? theme.bold(theme.fg("accent", task.key)) : task.key;
+        const keyStyled = isSelected ? theme.bold(theme.fg("accent", task.key)) : theme.fg("text", task.key);
         const phaseStyled = theme.fg(phaseThemeColor(task.phase), phasePlain);
         const sepStyled = theme.fg("dim", " · ");
 
@@ -612,7 +558,7 @@ export async function openTaskBoardOverlay(
         if (allBadges.length === 0 || availableForTitle >= minTitleWidth) {
           const clippedTitle =
             availableForTitle >= 1 ? truncateLine(task.title, availableForTitle) : "";
-          const titleStyled = isSelected ? theme.bold(clippedTitle) : clippedTitle;
+          const titleStyled = isSelected ? theme.bold(theme.fg("text", clippedTitle)) : theme.fg("text", clippedTitle);
           return [`${prefixStyled}${titleStyled}${renderInlineBadges(allBadges)}`];
         }
 
@@ -620,7 +566,7 @@ export async function openTaskBoardOverlay(
         // continuation row(s) below the title row, truncating only task.title.
         const titleBudget = Math.max(0, innerWidth - prefixWidth);
         const clippedTitle = titleBudget >= 1 ? truncateLine(task.title, titleBudget) : "";
-        const titleStyled = isSelected ? theme.bold(clippedTitle) : clippedTitle;
+        const titleStyled = isSelected ? theme.bold(theme.fg("text", clippedTitle)) : theme.fg("text", clippedTitle);
         const primaryRow = `${prefixStyled}${titleStyled}`;
 
         const contIndent = " ".repeat(Math.min(4 + depth * 2, Math.max(0, innerWidth - 1)));
@@ -652,31 +598,51 @@ export async function openTaskBoardOverlay(
           const safeWidth = Math.max(1, Math.floor(width));
           const innerWidth = safeWidth >= 5 ? safeWidth - 4 : Math.max(1, safeWidth - 2);
           const viewportHeight = resolveViewportHeight();
+          if (viewportHeight === 1) {
+            return [buildTopBorder(safeWidth, openCards.length)];
+          }
+          if (viewportHeight === 2) {
+            return [buildTopBorder(safeWidth, openCards.length), buildBottomBorder(safeWidth)];
+          }
           const lines: string[] = [];
 
-          lines.push(buildTopBorder(safeWidth, openCards.length));
-          const tabs = FILTER_ORDER.map((tab) =>
-            tab === filter ? theme.bold(theme.fg("accent", `[${tab.toUpperCase()}]`)) : theme.fg("muted", tab),
-          ).join("  ");
-          lines.push(buildBoxRow(tabs, safeWidth));
-          lines.push(buildDivider(safeWidth));
+          const includeTabs = viewportHeight >= 5;
+          const includeTopDivider = viewportHeight >= 7;
+          const includeHelp = viewportHeight >= 4;
+          const includeFooterDivider = viewportHeight >= 6;
+          const compactHelp = viewportHeight <= 7;
 
-          const helpLines = buildHelpLines(detailOpen, innerWidth).map((helpLine) =>
-            buildBoxRow(theme.fg("muted", helpLine), safeWidth),
-          );
-          const baseFooterCount = 1 + helpLines.length + 1; // divider + helpLines + bottomBorder
+          lines.push(buildTopBorder(safeWidth, openCards.length));
+          if (includeTabs) {
+            const tabs = FILTER_ORDER.map((tab) =>
+              tab === filter ? theme.bold(theme.fg("accent", `[${tab.toUpperCase()}]`)) : theme.fg("muted", tab),
+            ).join("  ");
+            lines.push(buildBoxRow(tabs, safeWidth));
+          }
+          if (includeTopDivider) {
+            lines.push(buildDivider(safeWidth));
+          }
+
+          const helpLines = includeHelp
+            ? buildHelpLines(detailOpen, innerWidth, compactHelp).map((helpLine) =>
+                buildBoxRow(theme.fg("muted", helpLine), safeWidth),
+              )
+            : [];
+          const baseFooterCount = (includeFooterDivider ? 1 : 0) + helpLines.length + 1;
           const footerLines: string[] = [];
-          if (statusMessage !== "") {
-            // Reserve at least 1 row for the selected task: use a dedicated status row when it fits,
-            // otherwise embed the status message inside the footer divider so task rows are never starved.
-            if (lines.length + baseFooterCount + 1 + 1 <= viewportHeight) {
-              footerLines.push(buildBoxRow(theme.fg("warning", truncateLine(statusMessage, innerWidth)), safeWidth));
-              footerLines.push(buildDivider(safeWidth));
+          if (includeFooterDivider) {
+            if (statusMessage !== "") {
+              // Reserve at least 1 row for the selected task: use a dedicated status row when it fits,
+              // otherwise embed the status message inside the footer divider so task rows are never starved.
+              if (lines.length + baseFooterCount + 1 + 1 <= viewportHeight) {
+                footerLines.push(buildBoxRow(theme.fg("warning", truncateLine(statusMessage, innerWidth)), safeWidth));
+                footerLines.push(buildDivider(safeWidth));
+              } else {
+                footerLines.push(buildDivider(safeWidth, statusMessage));
+              }
             } else {
-              footerLines.push(buildDivider(safeWidth, statusMessage));
+              footerLines.push(buildDivider(safeWidth));
             }
-          } else {
-            footerLines.push(buildDivider(safeWidth));
           }
           footerLines.push(...helpLines);
           footerLines.push(buildBottomBorder(safeWidth));
@@ -767,8 +733,9 @@ export async function openTaskBoardOverlay(
                 const entryRows = renderedEntries[i]!;
                 if (emittedRows > 0 && emittedRows + entryRows.length > rowBudget) break;
                 const sliceCount = Math.min(entryRows.length, rowBudget - emittedRows);
+                const rowBg: ThemeBg = i === selectedIndex ? SELECTED_BG : PANEL_BG;
                 for (let r = 0; r < sliceCount; r += 1) {
-                  lines.push(buildBoxRow(entryRows[r]!, safeWidth));
+                  lines.push(buildBoxRow(entryRows[r]!, safeWidth, rowBg));
                 }
                 emittedRows += sliceCount;
                 windowEnd = i + 1;
@@ -789,52 +756,58 @@ export async function openTaskBoardOverlay(
           }
 
           lines.push(...detailLines);
+          const minBoardHeight = Math.min(viewportHeight, MIN_BOARD_HEIGHT);
+          const padRows = Math.max(0, minBoardHeight - lines.length - footerLines.length);
+          for (let i = 0; i < padRows; i += 1) {
+            lines.push(buildBoxRow("", safeWidth));
+          }
           lines.push(...footerLines);
           return lines;
         },
         handleInput(data: string): void {
-          if (data === "q" || data === "\x1b") {
+          if (isKeyRelease(data)) return;
+          if (matchesKey(data, "q") || matchesKey(data, Key.escape)) {
             finish({ action: "close" });
             return;
           }
-          if (data === "j" || data === "\x1b[B") {
+          if (matchesKey(data, "j") || matchesKey(data, Key.down)) {
             moveSelection(1);
             return;
           }
-          if (data === "k" || data === "\x1b[A") {
+          if (matchesKey(data, "k") || matchesKey(data, Key.up)) {
             moveSelection(-1);
             return;
           }
-          if (data === "J" || data === "]" || data === "\x1b[6~") {
+          if (matchesKey(data, Key.shift("j")) || matchesKey(data, "]") || matchesKey(data, Key.pageDown)) {
             scrollDetails(1);
             return;
           }
-          if (data === "K" || data === "[" || data === "\x1b[5~") {
+          if (matchesKey(data, Key.shift("k")) || matchesKey(data, "[") || matchesKey(data, Key.pageUp)) {
             scrollDetails(-1);
             return;
           }
-          if (data === "1") {
+          if (matchesKey(data, "1")) {
             setFilter("active");
             return;
           }
-          if (data === "2") {
+          if (matchesKey(data, "2")) {
             setFilter("queued");
             return;
           }
-          if (data === "3") {
+          if (matchesKey(data, "3")) {
             setFilter("done");
             return;
           }
-          if (data === "4") {
+          if (matchesKey(data, "4")) {
             setFilter("all");
             return;
           }
-          if (data === "\t") {
+          if (matchesKey(data, Key.tab)) {
             const next = FILTER_ORDER[(FILTER_ORDER.indexOf(filter) + 1) % FILTER_ORDER.length]!;
             setFilter(next);
             return;
           }
-          if (data === "\r" || data === "\n") {
+          if (matchesKey(data, Key.enter) || data === "\n") {
             detailOpen = !detailOpen;
             detailScrollOffset = 0;
             detailRequestSeq += 1;
@@ -849,15 +822,19 @@ export async function openTaskBoardOverlay(
             requestRender();
             return;
           }
-          if (data === "c") {
+          if (matchesKey(data, "t")) {
+            finish({ action: "view-thread", taskKey: currentTask()?.key ?? null });
+            return;
+          }
+          if (matchesKey(data, "c")) {
             finish({ action: "answer-card", taskKey: currentTask()?.key ?? null });
             return;
           }
-          if (data === "s") {
+          if (matchesKey(data, "s")) {
             finish({ action: "swap-thread", taskKey: currentTask()?.key ?? null });
             return;
           }
-          if (data === "r") {
+          if (matchesKey(data, "r")) {
             refresh();
           }
         },
@@ -873,7 +850,7 @@ export async function openTaskBoardOverlay(
     },
     {
       overlay: true,
-      overlayOptions: { width: "100%" },
+      overlayOptions: DEFAULT_MODAL_OVERLAY_OPTIONS,
       blocked: { kind: "question", message: "Factory task board" },
     },
   );
@@ -889,17 +866,20 @@ export async function openTaskBoardOverlay(
 export async function openCardAnswerModal(
   ctx: Pick<ExtensionContext, "ui" | "hasUI">,
   dataSource: FactoryDataSource,
-  options: { cardId?: string; taskKey?: string } = {},
+  options: { cardId?: string; taskKey?: string; signal?: AbortSignal } = {},
 ): Promise<string | null> {
   if (!ctx.hasUI) {
     ctx.ui.notify("Interactive card modal requires an interactive Pi TUI session. Use /factory decide <card> <option>.", "warning");
     return null;
   }
+  const dialogOpts = options.signal ? { signal: options.signal } : undefined;
+  if (options.signal?.aborted) return null;
 
   const openCards = await dataSource.listCards({
     ...(options.taskKey === undefined ? {} : { taskKey: options.taskKey }),
     status: "open",
   });
+  if (options.signal?.aborted) return null;
   if (openCards.length === 0) {
     ctx.ui.notify(options.taskKey ? `No open cards for ${options.taskKey}.` : "No open cards waiting on you.", "info");
     return null;
@@ -920,8 +900,8 @@ export async function openCardAnswerModal(
       const esc = card.hand_up_reason ? ` · escalated: ${card.hand_up_reason}` : "";
       return `${card.task_key} [${holder}${esc}]: ${card.question} [${card.id}]`;
     });
-    const picked = await ctx.ui.select("Select an open Factory card to answer", labels);
-    if (picked === undefined) return null;
+    const picked = await ctx.ui.select("Select an open Factory card to answer", labels, dialogOpts);
+    if (options.signal?.aborted || picked === undefined) return null;
     const index = labels.indexOf(picked);
     selectedCard = index >= 0 ? openCards[index] : undefined;
   }
@@ -934,14 +914,14 @@ export async function openCardAnswerModal(
   }
 
   const optionLabels = cardOptions.map((opt) => `${opt.label} (${opt.id})`);
-  const chosenLabel = await ctx.ui.select(`${selectedCard.task_key}: ${selectedCard.question}`, optionLabels);
-  if (chosenLabel === undefined) return null;
+  const chosenLabel = await ctx.ui.select(`${selectedCard.task_key}: ${selectedCard.question}`, optionLabels, dialogOpts);
+  if (options.signal?.aborted || chosenLabel === undefined) return null;
   const optionIndex = optionLabels.indexOf(chosenLabel);
   const chosenOption = optionIndex >= 0 ? cardOptions[optionIndex] : undefined;
   if (chosenOption === undefined) return null;
 
-  const note = await ctx.ui.input("Optional note for the worker (Enter to skip, Esc to cancel)", "");
-  if (note === undefined) return null;
+  const note = await ctx.ui.input("Optional note for the worker (Enter to skip, Esc to cancel)", "", dialogOpts);
+  if (options.signal?.aborted || note === undefined) return null;
   const trimmedNote = note.trim();
 
   try {
@@ -966,18 +946,22 @@ export async function openCardAnswerModal(
 export async function openSwapThreadPicker(
   ctx: Pick<ExtensionContext, "ui" | "hasUI">,
   dataSource: FactoryDataSource,
-  options: { taskKey?: string } = {},
+  options: { threadId?: string; taskKey?: string; role?: SwapRole; projectId?: string; signal?: AbortSignal } = {},
 ): Promise<string | null> {
   if (!ctx.hasUI) {
     ctx.ui.notify("Interactive swap picker requires an interactive Pi TUI session. Use /factory swap-thread.", "warning");
     return null;
   }
+  const dialogOpts = options.signal ? { signal: options.signal } : undefined;
+  if (options.signal?.aborted) return null;
 
-  const tasks = await dataSource.listTasks();
-  const activeTasks = tasks.filter((task) => ACTIVE_PHASES.has(task.phase) && task.worker_thread_id !== null);
+  let targetThreadId = options.threadId;
   let targetKey = options.taskKey;
 
-  if (targetKey === undefined) {
+  if (targetThreadId === undefined && targetKey === undefined) {
+    const tasks = await dataSource.listTasks();
+    if (options.signal?.aborted) return null;
+    const activeTasks = tasks.filter((task) => ACTIVE_PHASES.has(task.phase) && task.worker_thread_id !== null);
     if (activeTasks.length === 0) {
       ctx.ui.notify("No active tasks with a running worker thread to swap.", "info");
       return null;
@@ -986,15 +970,25 @@ export async function openSwapThreadPicker(
       targetKey = activeTasks[0]!.key;
     } else {
       const taskLabels = activeTasks.map((task) => `${task.key} [${task.phase}] ${task.title}`);
-      const pickedTask = await ctx.ui.select("Select a task to swap onto another model", taskLabels);
-      if (pickedTask === undefined) return null;
+      const pickedTask = await ctx.ui.select("Select a task to swap onto another model", taskLabels, dialogOpts);
+      if (options.signal?.aborted || pickedTask === undefined) return null;
       const idx = taskLabels.indexOf(pickedTask);
       targetKey = idx >= 0 ? activeTasks[idx]!.key : undefined;
     }
   }
-  if (targetKey === undefined) return null;
+  if (targetThreadId === undefined && targetKey === undefined) return null;
+
+  const targetLabel =
+    targetThreadId !== undefined
+      ? targetKey !== undefined && options.role !== undefined
+        ? `${targetKey} ${options.role} (thread ${targetThreadId})`
+        : options.projectId !== undefined && options.role !== undefined
+          ? `${options.projectId} ${options.role} (thread ${targetThreadId})`
+          : `thread ${targetThreadId}`
+      : targetKey!;
 
   const providers = await dataSource.listProviders();
+  if (options.signal?.aborted) return null;
   const modelChoices: { providerId: string; modelId: string; label: string }[] = [];
   for (const provider of providers) {
     for (const model of provider.models) {
@@ -1012,23 +1006,46 @@ export async function openSwapThreadPicker(
   }
 
   const choiceLabels = modelChoices.map((choice) => choice.label);
-  const pickedModel = await ctx.ui.select(`Swap ${targetKey} to which model?`, choiceLabels);
-  if (pickedModel === undefined) return null;
+  const pickedModel = await ctx.ui.select(`Swap ${targetLabel} to which model?`, choiceLabels, dialogOpts);
+  if (options.signal?.aborted || pickedModel === undefined) return null;
   const choiceIndex = choiceLabels.indexOf(pickedModel);
   const chosen = choiceIndex >= 0 ? modelChoices[choiceIndex] : undefined;
   if (chosen === undefined) return null;
 
-  const reasonInput = await ctx.ui.input(`Reason for swapping ${targetKey} to ${chosen.providerId}/${chosen.modelId}`, "Swapped from Pi TUI");
-  if (reasonInput === undefined) return null;
+  const reasonInput = await ctx.ui.input(
+    `Reason for swapping ${targetLabel} to ${chosen.providerId}/${chosen.modelId}`,
+    "Swapped from Pi TUI",
+    dialogOpts,
+  );
+  if (options.signal?.aborted || reasonInput === undefined) return null;
   const reason = reasonInput.trim() || "Swapped from Pi TUI";
 
   try {
-    const text = await dataSource.swapThread({
-      task: targetKey,
-      provider: chosen.providerId,
-      model: chosen.modelId,
-      reason,
-    });
+    // role-swap accepts either `thread` OR `task`, never both.
+    // For task-scoped roles (`lead`, `worker`, `orchestrator`) with a known taskKey, prefer `{ task, role }`
+    // so a shared thread leading multiple tasks in the same project targets the exact task unambiguously.
+    // For `respondent` (multiple reviewers can exist per task) and `delegate` (project-scoped), use `{ thread, role, project }`.
+    const useTaskRoleSelector =
+      targetKey !== undefined &&
+      (options.role === "lead" || options.role === "worker" || options.role === "orchestrator");
+    const text = await dataSource.swapThread(
+      useTaskRoleSelector
+        ? {
+            task: targetKey!,
+            role: options.role!,
+            provider: chosen.providerId,
+            model: chosen.modelId,
+            reason,
+          }
+        : {
+            ...(targetThreadId !== undefined ? { thread: targetThreadId } : { task: targetKey! }),
+            ...(options.role !== undefined ? { role: options.role } : {}),
+            ...(options.projectId !== undefined ? { project: options.projectId } : {}),
+            provider: chosen.providerId,
+            model: chosen.modelId,
+            reason,
+          },
+    );
     ctx.ui.notify(text, "info");
     return text;
   } catch (error) {

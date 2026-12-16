@@ -27,9 +27,24 @@ import { existsSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { FactoryError, Forbidden, RetiredThreadError } from "../errors.js";
 import { isInsideProtectedDir } from "../host/sandbox.js";
-import type { FactoryHost, ProtectedPathRuleSet, ThreadStatus, ThreadUsage } from "../host/types.js";
+import type {
+  FactoryHost,
+  ProtectedPathRuleSet,
+  ReadThreadTranscriptOptions,
+  ThreadStatus,
+  ThreadTranscriptUpdate,
+  ThreadUsage,
+} from "../host/types.js";
+import {
+  computeTaskActivityStarts,
+  createThreadTranscriptService,
+  listAgentThreadSummaries,
+  type AgentThreadSummary,
+  type ThreadTranscriptSnapshot,
+  type ThreadTranscriptSubscription,
+} from "./thread-transcript.js";
 
-export type { ProtectedPathRuleSet };
+export type { AgentThreadSummary, ProtectedPathRuleSet, ThreadTranscriptSnapshot, ThreadTranscriptSubscription };
 import type { TaskPhase } from "../store/migrations.js";
 import {
   Store,
@@ -39,6 +54,7 @@ import {
   type GateRunRow,
   type OverlapPolicy,
   type ProjectDelegateRow,
+  type ProjectPersonNoteRow,
   type ProjectRow,
   type SwapRole,
   type TaskReworkLinkRow,
@@ -172,6 +188,9 @@ export class Engine {
   readonly #defaultRoleModels: DefaultRoleModels | undefined;
   /** Plaintext bearer tokens held in daemon process memory only (SQLite stores SHA-256 hashes only). */
   readonly #liveTokens = new Map<string, string>();
+  /** All runtime secrets (issued thread tokens and daemon human tokens) scrubbed from transcripts and updates. */
+  readonly #redactedSecrets = new Set<string>();
+  readonly #threadTranscripts: ReturnType<typeof createThreadTranscriptService>;
   /** Tasks whose checkout repair failed on startup; held out of dispatch/gating/merging until repaired. */
   readonly #brokenWorktrees = new Set<string>();
   /** Gate runs and task merges currently executing in-process so live repair() never duplicates them. */
@@ -350,6 +369,14 @@ export class Engine {
       },
       dispatchGate: (runId, taskKey) => this.#track(this.#runGate(runId), `Resuming gate of ${taskKey}`, taskKey),
       dispatchMerge: (key) => this.#track(this.#merge(key), `Resuming merge of ${key}`, key),
+    });
+    this.#threadTranscripts = createThreadTranscriptService({
+      store: this.store,
+      threads: this.host.threads,
+      effectiveOrchestrator: (task) => this.#delegation.effectiveOrchestrator(task),
+      effectiveLead: (task) => this.#delegation.effectiveLead(task),
+      effectiveSliceLead: (task) => this.#delegation.effectiveSliceLead(task),
+      getSecrets: () => [...this.#redactedSecrets],
     });
     this.host.threads.onThreadIdle?.((threadId) => {
       this.#track(this.#onThreadIdle(threadId), `Handling idle thread ${threadId}`);
@@ -892,6 +919,42 @@ export class Engine {
     return false;
   }
 
+  /** Register a runtime secret (such as daemon humanToken) so it is always redacted from transcripts and updates. */
+  registerRedactedSecret(secret: string): () => void {
+    this.#redactedSecrets.add(secret);
+    return () => this.#redactedSecrets.delete(secret);
+  }
+
+  threadMetadata(threadId: string): { role: string | null; taskKey: string | null; retired: boolean } {
+    return this.#threadTranscripts.threadMetadata(threadId);
+  }
+
+  canAccessThread(by: Actor, targetThreadId: string): boolean {
+    return this.#threadTranscripts.canAccessThread(by, targetThreadId);
+  }
+
+  assertThreadAccess(by: Actor, targetThreadId: string): void {
+    this.#threadTranscripts.assertThreadAccess(by, targetThreadId);
+  }
+
+  threadTranscript(
+    threadId: string,
+    options: ReadThreadTranscriptOptions = {},
+    by: Actor = null,
+  ): Promise<ThreadTranscriptSnapshot> {
+    return this.#threadTranscripts.threadTranscript(threadId, options, by);
+  }
+
+  subscribeThread(
+    threadId: string,
+    onUpdate: (update: ThreadTranscriptUpdate) => void,
+    options: ReadThreadTranscriptOptions = {},
+    by: Actor = null,
+    onAccessLost?: () => void,
+  ): Promise<ThreadTranscriptSubscription> {
+    return this.#threadTranscripts.subscribeThread(threadId, onUpdate, options, by, onAccessLost);
+  }
+
   /** A thread never loosens the gate of a task it holds; the person and other threads may. Synchronous. */
   refuseLoosening(by: Actor, on: { projectId: string } | { task: TaskRow }, what: string): void {
     if (by === null) return;
@@ -918,6 +981,7 @@ export class Engine {
     const token = randomBytes(32).toString("hex");
     this.store.insertToken({ tokenHash: hashToken(token), token: "", threadId, role });
     this.#liveTokens.set(threadId, token);
+    this.#redactedSecrets.add(token);
     return token;
   }
 
@@ -2239,12 +2303,12 @@ export class Engine {
 
   // ── agent-to-agent messaging (steer, message, tell) ────────────────────────────────────────────────────────
 
-  steer(key: string, text: string, by: Actor): { key: string; threadId: string; phase: TaskPhase } {
-    return this.#messaging.steer(key, text, by);
+  steer(key: string, text: string, by: Actor, expectedThreadId?: string): { key: string; threadId: string; phase: TaskPhase } {
+    return this.#messaging.steer(key, text, by, expectedThreadId);
   }
 
-  message(key: string, text: string, by: Actor): { key: string; threadId: string; phase: TaskPhase } {
-    return this.#messaging.message(key, text, by);
+  message(key: string, text: string, by: Actor, expectedThreadId?: string): { key: string; threadId: string; phase: TaskPhase } {
+    return this.#messaging.message(key, text, by, expectedThreadId);
   }
 
   tell(threadId: string, text: string, by: Actor): Promise<{ threadId: string; from: string; taskKey: string | null }> {
@@ -2306,12 +2370,44 @@ export class Engine {
 
   // ── delegation hierarchy (delegate, lead, slice, stop cards) ───────────────────────────────────────────────
 
+  projects(): ProjectRow[] {
+    return this.store.projects();
+  }
+
+  projectDelegates(): ProjectDelegateRow[] {
+    return this.store.listProjectDelegates();
+  }
+
+  agentThreads(): Promise<AgentThreadSummary[]> {
+    return listAgentThreadSummaries(this.store, this.host?.threads);
+  }
+
+  taskActivityStarts(): Record<string, number> {
+    return computeTaskActivityStarts(this.store);
+  }
+
   projectDelegate(projectId: string): ProjectDelegateRow | null {
     return this.#delegation.projectDelegate(projectId);
   }
 
   setProjectDelegate(projectId: string, threadId: string | null, by: Actor): { projectId: string; delegate: ProjectDelegateRow | null; changed: boolean } {
     return this.#delegation.setProjectDelegate(projectId, threadId, by);
+  }
+
+  personNote(projectId: string): ProjectPersonNoteRow | null {
+    return this.#delegation.personNote(projectId);
+  }
+
+  listPersonNotes(): ProjectPersonNoteRow[] {
+    return this.#delegation.listPersonNotes();
+  }
+
+  tellPerson(
+    projectId: string,
+    body: string,
+    by: Actor,
+  ): { project: string; note: ProjectPersonNoteRow; changed: boolean } {
+    return this.#delegation.tellPerson(projectId, body, by);
   }
 
   taskLead(taskKey: string): { key: string; leadThreadId: string | null; inheritedFrom: string | null } {

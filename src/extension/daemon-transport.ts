@@ -57,6 +57,7 @@ export function registerDaemonFactoryExtension(
   const maxEvents = extensionOptions.maxRecentEvents ?? 50;
   const baseReconnectDelayMs = Math.max(10, extensionOptions.reconnectDelayMs ?? 500);
   const eventLog: FactoryEvent[] = [];
+  const localEventListeners = new Set<(event: FactoryEvent) => void>();
 
   const initialSandboxRole =
     typeof extensionOptions.sandbox?.policy === "object" ? extensionOptions.sandbox.policy.role : undefined;
@@ -125,6 +126,13 @@ export function registerDaemonFactoryExtension(
     if (!duplicate) {
       eventLog.push(event);
       if (eventLog.length > maxEvents) eventLog.splice(0, eventLog.length - maxEvents);
+      for (const listener of [...localEventListeners]) {
+        try {
+          listener(event);
+        } catch {
+          // Ignore listener errors.
+        }
+      }
     }
     if (!deliverWatch) return false;
     try {
@@ -458,9 +466,38 @@ export function registerDaemonFactoryExtension(
       const { result } = await client.callOperation<ProviderModels[]>("providers", {});
       return result;
     },
+    loadDashboardMeta: async () => {
+      try {
+        const client = await getClient();
+        return await client.dashboardMeta();
+      } catch {
+        return { projects: [], delegates: [], notes: [], threads: [], taskActivityStarts: {} };
+      }
+    },
     recentEvents: (taskKey) => (taskKey === undefined ? [...eventLog] : eventLog.filter((ev) => ev.taskKey === taskKey)),
+    subscribeEvents: (onEvent) => {
+      localEventListeners.add(onEvent);
+      return () => {
+        localEventListeners.delete(onEvent);
+      };
+    },
     decideCard: (input) => callOperation(findOp(operations, "decide"), input),
     swapThread: (input) => callOperation(findOp(operations, "swap-thread"), input),
+    pauseTask: (input) => callOperation(findOp(operations, "pause"), input),
+    resumeTask: (input) => callOperation(findOp(operations, "resume"), input),
+    createTask: (input) => callOperation(findOp(operations, "create-task"), input),
+    createTicket: (input) => callOperation(findOp(operations, "create-ticket"), input),
+    readThreadTranscript: async (threadId, options) => {
+      const client = await getClient();
+      return client.threadTranscript(threadId, options);
+    },
+    subscribeThread: async (threadId, onUpdate, options) => {
+      const client = await getClient();
+      return client.subscribeThread(threadId, onUpdate, options);
+    },
+    steerTask: (input) => callOperation(findOp(operations, "steer"), input),
+    messageOrchestrator: (input) => callOperation(findOp(operations, "message"), input),
+    tellThread: (input) => callOperation(findOp(operations, "tell"), input),
   };
 
   const sandboxOptions: SandboxOptions = {
@@ -559,6 +596,7 @@ export function registerDaemonFactoryExtension(
       activeUi = null;
       cancelReconnect();
       const current = activeClient;
+      localEventListeners.clear();
       clearClient();
       current?.close();
     },

@@ -2,9 +2,11 @@
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { createConnection, type Socket } from "node:net";
-import { PI_FACTORY_TOKEN_ENV } from "../engine/engine.js";
+import { PI_FACTORY_TOKEN_ENV, type AgentThreadSummary, type ThreadTranscriptSnapshot } from "../engine/engine.js";
+import type { ProjectDelegateRow, ProjectPersonNoteRow, ProjectRow } from "../store/store.js";
+import { applyThreadTranscriptUpdate } from "../engine/transcript-state.js";
 import { FactoryError, Forbidden } from "../errors.js";
-import type { FactoryEvent } from "../host/types.js";
+import type { FactoryEvent, ReadThreadTranscriptOptions, ThreadTranscriptUpdate } from "../host/types.js";
 import {
   encodeFrame,
   PI_FACTORY_HUMAN_TOKEN_ENV,
@@ -39,6 +41,66 @@ interface PendingCall {
   reject: (error: Error) => void;
 }
 
+export interface SubscribeThreadClientOptions extends ReadThreadTranscriptOptions {
+  /** Called when the daemon closes the thread stream or the socket disconnects unexpectedly. */
+  onClose?: (reason: "server_closed" | "disconnected") => void;
+}
+
+interface ThreadListenerEntry {
+  readonly listener: (update: ThreadTranscriptUpdate) => void;
+  readonly onClose?: (reason: "server_closed" | "disconnected") => void;
+  /** Non-null until the caller has received the returned snapshot and queued updates have flushed. */
+  pendingBuffer: ThreadTranscriptUpdate[] | null;
+}
+
+interface ThreadClientStream {
+  closed: boolean;
+  closeReason: null | "server_closed" | "disconnected" | "local_cancel";
+  live: boolean;
+  latestSnapshot: ThreadTranscriptSnapshot | null;
+  readonly listeners: Map<symbol, ThreadListenerEntry>;
+}
+
+function sliceSnapshotLimit(snapshot: ThreadTranscriptSnapshot, limit?: number): ThreadTranscriptSnapshot {
+  if (limit === undefined || snapshot.messages.length <= limit) {
+    return { ...snapshot, messages: [...snapshot.messages] };
+  }
+  return {
+    ...snapshot,
+    messages: snapshot.messages.slice(snapshot.messages.length - limit),
+    hasEarlier: true,
+  };
+}
+
+function mergeOlderSnapshot(
+  older: ThreadTranscriptSnapshot,
+  current: ThreadTranscriptSnapshot,
+  limit?: number,
+): ThreadTranscriptSnapshot {
+  const seen = new Set<string>();
+  const combined = [];
+  for (const msg of older.messages) {
+    if (!seen.has(msg.id)) {
+      seen.add(msg.id);
+      combined.push(msg);
+    }
+  }
+  for (const msg of current.messages) {
+    if (!seen.has(msg.id)) {
+      seen.add(msg.id);
+      combined.push(msg);
+    }
+  }
+  return sliceSnapshotLimit(
+    {
+      ...current,
+      messages: combined,
+      hasEarlier: older.hasEarlier || current.hasEarlier,
+    },
+    limit,
+  );
+}
+
 function readTokenFile(path: string | undefined): string | undefined {
   if (path === undefined) return undefined;
   try {
@@ -53,6 +115,7 @@ export class DaemonClient {
   readonly #pending = new Map<string, PendingCall>();
   readonly #closeListeners = new Set<() => void>();
   readonly #eventListeners = new Set<(event: FactoryEvent) => void>();
+  readonly #threadStreams = new Map<string, ThreadClientStream>();
   #eventsSubscribed = false;
   readonly #token: string | undefined;
   readonly #claimedThreadId: string | undefined;
@@ -90,6 +153,30 @@ export class DaemonClient {
             }
             continue;
           }
+          if ("type" in frame && frame.type === "thread_update") {
+            const stream = this.#threadStreams.get(frame.threadId);
+            if (stream !== undefined && !stream.closed) {
+              if (stream.latestSnapshot !== null) {
+                stream.latestSnapshot = applyThreadTranscriptUpdate(stream.latestSnapshot, frame.update);
+              }
+              for (const entry of [...stream.listeners.values()]) {
+                if (entry.pendingBuffer !== null) {
+                  entry.pendingBuffer.push(frame.update);
+                  continue;
+                }
+                try {
+                  entry.listener(frame.update);
+                } catch {
+                  // Ignore thread update listener errors.
+                }
+              }
+            }
+            continue;
+          }
+          if ("type" in frame && frame.type === "thread_closed") {
+            this.#closeClientThreadStream(frame.threadId, "server_closed");
+            continue;
+          }
           const response = frame as DaemonResponse;
           const entry = this.#pending.get(response.id);
           if (entry !== undefined) {
@@ -103,6 +190,9 @@ export class DaemonClient {
     });
     const failAll = (error: Error) => {
       this.#closed = true;
+      for (const threadId of [...this.#threadStreams.keys()]) {
+        this.#closeClientThreadStream(threadId, "disconnected");
+      }
       for (const entry of this.#pending.values()) entry.reject(error);
       this.#pending.clear();
       for (const listener of [...this.#closeListeners]) {
@@ -222,6 +312,38 @@ export class DaemonClient {
     return typeof payload?.taskKey === "string" ? payload.taskKey : undefined;
   }
 
+  async dashboardMeta(): Promise<{
+    projects: ProjectRow[];
+    delegates: ProjectDelegateRow[];
+    notes: ProjectPersonNoteRow[];
+    threads: AgentThreadSummary[];
+    taskActivityStarts: Record<string, number>;
+  }> {
+    const res = await this.#request({
+      method: "dashboard_meta",
+      ...(this.#token === undefined ? {} : { token: this.#token }),
+    });
+    const payload = res.result as
+      | {
+          projects?: ProjectRow[];
+          delegates?: ProjectDelegateRow[];
+          notes?: ProjectPersonNoteRow[];
+          threads?: AgentThreadSummary[];
+          taskActivityStarts?: Record<string, number>;
+        }
+      | undefined;
+    return {
+      projects: Array.isArray(payload?.projects) ? payload.projects : [],
+      delegates: Array.isArray(payload?.delegates) ? payload.delegates : [],
+      notes: Array.isArray(payload?.notes) ? payload.notes : [],
+      threads: Array.isArray(payload?.threads) ? payload.threads : [],
+      taskActivityStarts:
+        payload?.taskActivityStarts && typeof payload.taskActivityStarts === "object"
+          ? payload.taskActivityStarts
+          : {},
+    };
+  }
+
   async protectedPaths(cwd?: string): Promise<string[]> {
     const res = await this.#request({
       method: "protected_paths",
@@ -296,6 +418,214 @@ export class DaemonClient {
     await this.#request({
       method: "ack_event",
       eventId,
+      ...(this.#token === undefined ? {} : { token: this.#token }),
+    });
+  }
+
+  async threadTranscript(threadId: string, options: ReadThreadTranscriptOptions = {}): Promise<ThreadTranscriptSnapshot> {
+    const res = await this.#request({
+      method: "thread_transcript",
+      threadId,
+      ...(options.limit === undefined ? {} : { limit: options.limit }),
+      ...(this.#token === undefined ? {} : { token: this.#token }),
+    });
+    return res.result as ThreadTranscriptSnapshot;
+  }
+
+  #closeClientThreadStream(threadId: string, reason: "server_closed" | "disconnected" | "local_cancel"): void {
+    const stream = this.#threadStreams.get(threadId);
+    if (stream === undefined) return;
+    stream.closed = true;
+    stream.closeReason = reason;
+    stream.live = false;
+    stream.latestSnapshot = null;
+    const listeners = [...stream.listeners.values()];
+    for (const entry of listeners) {
+      entry.pendingBuffer = null;
+    }
+    stream.listeners.clear();
+    this.#threadStreams.delete(threadId);
+    if (reason !== "local_cancel") {
+      for (const entry of listeners) {
+        try {
+          entry.onClose?.(reason);
+        } catch {
+          // Ignore thread close listener errors.
+        }
+      }
+    }
+  }
+
+  async #removeThreadListener(threadId: string, stream: ThreadClientStream, registrationId: symbol): Promise<void> {
+    if (stream.closed || this.#threadStreams.get(threadId) !== stream) return;
+    const entry = stream.listeners.get(registrationId);
+    if (entry === undefined) return;
+    entry.pendingBuffer = null;
+    stream.listeners.delete(registrationId);
+    if (stream.listeners.size === 0) {
+      const wasLive = stream.live;
+      this.#closeClientThreadStream(threadId, "local_cancel");
+      if (wasLive && !this.isClosed) {
+        await this.unsubscribeThread(threadId);
+      }
+    }
+  }
+
+  #scheduleListenerActivation(
+    threadId: string,
+    stream: ThreadClientStream,
+    registrationId: symbol,
+    entry: ThreadListenerEntry,
+  ): void {
+    // Flush after the caller's await continuation completes so the caller installs its baseline snapshot first.
+    setImmediate(() => {
+      if (stream.closed || this.#threadStreams.get(threadId) !== stream || stream.listeners.get(registrationId) !== entry) {
+        entry.pendingBuffer = null;
+        return;
+      }
+      const buffered = entry.pendingBuffer;
+      entry.pendingBuffer = null;
+      if (buffered === null) return;
+      for (const update of buffered) {
+        if (stream.closed || this.#threadStreams.get(threadId) !== stream || stream.listeners.get(registrationId) !== entry) {
+          return;
+        }
+        try {
+          entry.listener(update);
+        } catch {
+          // Ignore thread update listener errors.
+        }
+      }
+    });
+  }
+
+  async subscribeThread(
+    threadId: string,
+    listener: (update: ThreadTranscriptUpdate) => void,
+    options: SubscribeThreadClientOptions = {},
+  ): Promise<
+    | { subscribed: true; transcript: ThreadTranscriptSnapshot; unsubscribe: () => Promise<void> }
+    | { subscribed: false; transcript?: undefined; unsubscribe: () => Promise<void> }
+  > {
+    const registrationId = Symbol("thread-sub");
+    const makeUnsubscribe = (stream: ThreadClientStream): (() => Promise<void>) => {
+      let unsubscribed = false;
+      return async () => {
+        if (unsubscribed) return;
+        unsubscribed = true;
+        await this.#removeThreadListener(threadId, stream, registrationId);
+      };
+    };
+
+    const makeListenerEntry = (): ThreadListenerEntry => ({
+      listener,
+      ...(options.onClose === undefined ? {} : { onClose: options.onClose }),
+      pendingBuffer: [],
+    });
+
+    // Reuse an already-live server stream without replacing the host observer, aligning the new
+    // listener's baseline snapshot with the stream's exact latestSnapshot position.
+    const existing = this.#threadStreams.get(threadId);
+    if (existing !== undefined && !existing.closed && existing.live && existing.latestSnapshot !== null) {
+      const requestedLimit = options.limit ?? 50;
+      const needsOlderHistory =
+        existing.latestSnapshot.hasEarlier && requestedLimit > existing.latestSnapshot.messages.length;
+      const entry = makeListenerEntry();
+      existing.listeners.set(registrationId, entry);
+
+      let olderSnapshot: ThreadTranscriptSnapshot | null = null;
+      if (needsOlderHistory) {
+        try {
+          olderSnapshot = await this.threadTranscript(threadId, options);
+        } catch (error) {
+          // Run the shared last-listener cleanup so a failed join never leaves an orphaned server stream.
+          try {
+            await this.#removeThreadListener(threadId, existing, registrationId);
+          } catch {
+            // Preserve the original snapshot error.
+          }
+          throw error;
+        }
+      }
+
+      if (existing.closed || this.#threadStreams.get(threadId) !== existing || !existing.listeners.has(registrationId)) {
+        entry.pendingBuffer = null;
+        // Explicit local cancellation is final for this registration; only fall through on server_closed.
+        if (existing.closeReason !== "server_closed" || this.isClosed) {
+          return { subscribed: false, unsubscribe: async () => undefined };
+        }
+      } else {
+        // Align baseline to existing.latestSnapshot (which already incorporates every update received so far),
+        // and discard updates already folded into latestSnapshot while keeping entry.pendingBuffer for future ones.
+        const current = existing.latestSnapshot!;
+        const transcript =
+          olderSnapshot === null
+            ? sliceSnapshotLimit(current, options.limit)
+            : mergeOlderSnapshot(olderSnapshot, current, options.limit);
+        entry.pendingBuffer = [];
+        this.#scheduleListenerActivation(threadId, existing, registrationId, entry);
+        return { subscribed: true, transcript, unsubscribe: makeUnsubscribe(existing) };
+      }
+    }
+
+    const entry = makeListenerEntry();
+    const stream: ThreadClientStream = {
+      closed: false,
+      closeReason: null,
+      live: false,
+      latestSnapshot: null,
+      listeners: new Map([[registrationId, entry]]),
+    };
+    this.#threadStreams.set(threadId, stream);
+
+    let payload: { subscribed?: boolean; transcript?: ThreadTranscriptSnapshot };
+    try {
+      const res = await this.#request({
+        method: "subscribe_thread",
+        threadId,
+        ...(options.limit === undefined ? {} : { limit: options.limit }),
+        ...(this.#token === undefined ? {} : { token: this.#token }),
+      });
+      payload = (res.result ?? {}) as { subscribed?: boolean; transcript?: ThreadTranscriptSnapshot };
+    } catch (error) {
+      await this.#removeThreadListener(threadId, stream, registrationId);
+      throw error;
+    }
+
+    // Verify this registration still owns an open stream (guards against same-read thread_closed or local cancel).
+    if (
+      stream.closed ||
+      this.#threadStreams.get(threadId) !== stream ||
+      !stream.listeners.has(registrationId) ||
+      payload.subscribed !== true ||
+      payload.transcript === undefined
+    ) {
+      await this.#removeThreadListener(threadId, stream, registrationId);
+      return { subscribed: false, unsubscribe: async () => undefined };
+    }
+
+    // Build latestSnapshot from baseline + any updates buffered in the same read chunk, while keeping
+    // entry.pendingBuffer intact so the caller installs baseline first and then receives those updates in order.
+    let latest = payload.transcript;
+    for (const bufferedUpdate of entry.pendingBuffer ?? []) {
+      latest = applyThreadTranscriptUpdate(latest, bufferedUpdate);
+    }
+    stream.latestSnapshot = latest;
+    stream.live = true;
+    this.#scheduleListenerActivation(threadId, stream, registrationId, entry);
+    return {
+      subscribed: true,
+      transcript: payload.transcript,
+      unsubscribe: makeUnsubscribe(stream),
+    };
+  }
+
+  async unsubscribeThread(threadId: string): Promise<void> {
+    this.#closeClientThreadStream(threadId, "local_cancel");
+    if (this.isClosed) return;
+    await this.#request({
+      method: "unsubscribe_thread",
+      threadId,
       ...(this.#token === undefined ? {} : { token: this.#token }),
     });
   }

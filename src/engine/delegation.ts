@@ -9,6 +9,7 @@ import type {
   CardHolderKind,
   CardRow,
   ProjectDelegateRow,
+  ProjectPersonNoteRow,
   ProjectRow,
   SliceRow,
   Store,
@@ -312,6 +313,40 @@ export function createDelegation(deps: DelegationDeps) {
   const projectDelegate = (projectId: string): ProjectDelegateRow | null => {
     project(projectId);
     return store.projectDelegate(projectId);
+  };
+
+  const personNote = (projectId: string): ProjectPersonNoteRow | null => {
+    project(projectId);
+    return store.projectPersonNote(projectId);
+  };
+
+  const listPersonNotes = (): ProjectPersonNoteRow[] => store.listProjectPersonNotes();
+
+  const tellPerson = (
+    projectId: string,
+    body: string,
+    by: Actor,
+  ): { project: string; note: ProjectPersonNoteRow; changed: boolean } => {
+    return atomic(() => {
+      project(projectId);
+      const trimmed = body.trim();
+      if (trimmed === "") throw new FactoryError("Write a status note: it is empty.");
+      if (by === null) {
+        throw new Forbidden(`Only the current delegate of ${projectId} can leave a Today status note.`);
+      }
+      assertVouched(by, `Updating the Today note for ${projectId}`);
+      const currentDelegate = store.projectDelegate(projectId);
+      if (currentDelegate === null || currentDelegate.thread_id !== by.threadId) {
+        throw new Forbidden(`Only the current delegate of ${projectId} can leave a Today status note.`);
+      }
+      const note = store.setProjectPersonNote(projectId, {
+        authorThreadId: by.threadId,
+        authorLabel: `delegate (${by.threadId})`,
+        body: trimmed,
+      });
+      event(null, "tell-person", actorWords(by), `Updated Today note for ${projectId}: ${trimmed}`);
+      return { project: projectId, note, changed: true };
+    });
   };
 
   const setProjectDelegate = (
@@ -761,6 +796,9 @@ export function createDelegation(deps: DelegationDeps) {
     assignCardHolder,
     projectDelegate,
     setProjectDelegate,
+    personNote,
+    listPersonNotes,
+    tellPerson,
     taskLead,
     setTaskLead,
     listSlices,

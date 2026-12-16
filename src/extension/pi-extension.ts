@@ -1,6 +1,7 @@
 // The Pi coding agent extension: generates `pi.registerTool(...)` tools and `/factory` slash commands from the single
 // operations registry, enforces in-harness `tool_call` sandboxing, delivers live watch notices via `pi.sendMessage(...)`,
 // persists lightweight UI state via `pi.appendEntry(...)`, and provides interactive pi-tui views.
+import { writeSync } from "node:fs";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { parsePipeline } from "../engine/pipeline.js";
 import { FactoryError } from "../errors.js";
@@ -8,6 +9,7 @@ import type { FactoryEvent } from "../host/types.js";
 import {
   commands,
   parametersOf,
+  parseCommandArgs,
   parseOperationInput,
   runCommandLine,
   seenBy,
@@ -17,12 +19,18 @@ import {
   type Role,
   type Services,
 } from "../operations/registry.js";
+import { openFactoryDashboard } from "./dashboard.js";
 import { registerToolCallSandbox, type SandboxOptions, type SessionRole } from "./sandbox.js";
+import {
+  openTaskThreadViewer,
+  openThreadViewer,
+  type ThreadViewerDataSource,
+} from "./thread-viewer.js";
+import { isInteractiveTui, sanitizeMultiline } from "./tui-frame.js";
 import {
   clearFactoryStatus,
   openCardAnswerModal,
   openSwapThreadPicker,
-  openTaskBoardOverlay,
   updateFactoryStatus,
   type FactoryDataSource,
 } from "./tui.js";
@@ -44,6 +52,8 @@ export interface FactoryExtensionOptions {
   maxRecentEvents?: number;
   /** Base delay in ms before an idle session retries connecting to an externally started daemon (default 500). */
   reconnectDelayMs?: number;
+  /** Optional output sink used in Pi `print` mode where `ctx.ui.notify` is a no-op (defaults to stdout/stderr). */
+  writePrintOutput?: (text: string, isError: boolean) => void;
 }
 
 export interface FactoryExtensionHandle {
@@ -73,9 +83,19 @@ interface InteractiveCommandSpec {
 
 const INTERACTIVE_COMMANDS: readonly InteractiveCommandSpec[] = [
   {
+    name: "dashboard",
+    usage: "/factory dashboard",
+    summary: "Open the full-viewport 3-pane Factory workspace (aliases: /factory board, /factory ui).",
+  },
+  {
     name: "board",
     usage: "/factory board",
-    summary: "Open the interactive Factory task board overlay (filter, inspect details, cards, events).",
+    summary: "Open the full-viewport Factory workspace (alias for /factory dashboard).",
+  },
+  {
+    name: "ui",
+    usage: "/factory ui",
+    summary: "Open the full-viewport Factory workspace (alias for /factory dashboard).",
   },
   {
     name: "answer",
@@ -86,6 +106,11 @@ const INTERACTIVE_COMMANDS: readonly InteractiveCommandSpec[] = [
     name: "swap",
     usage: "/factory swap [task-key]",
     summary: "Pick an active task and replacement model for swap-thread.",
+  },
+  {
+    name: "thread",
+    usage: "/factory thread <id>",
+    summary: "Open the live thread viewer & interactive console (falls back to formatted output without UI).",
   },
 ];
 
@@ -120,9 +145,41 @@ export function registerWithTransport(
 ): FactoryExtensionHandle {
   const watch = new WatchDeliveryController(pi, options.watch);
   const unsubscribers: (() => void)[] = [];
+  const activeModalDisposers = new Set<() => void>();
   let activeUi: Pick<ExtensionContext, "ui">["ui"] | null = null;
   let disposed = false;
   let refreshSeq = 0;
+
+  const registerModalDispose = (dispose: () => void): (() => void) => {
+    if (disposed) {
+      dispose();
+      return () => undefined;
+    }
+    activeModalDisposers.add(dispose);
+    return () => {
+      activeModalDisposers.delete(dispose);
+    };
+  };
+
+  const toThreadViewerDataSource = (): (ThreadViewerDataSource & { getTask: FactoryDataSource["getTask"] }) | null => {
+    const ds = transport.dataSource;
+    if (
+      typeof ds.readThreadTranscript !== "function" ||
+      typeof ds.steerTask !== "function" ||
+      typeof ds.messageOrchestrator !== "function" ||
+      typeof ds.tellThread !== "function"
+    ) {
+      return null;
+    }
+    return {
+      getTask: ds.getTask.bind(ds),
+      readThreadTranscript: ds.readThreadTranscript.bind(ds),
+      ...(typeof ds.subscribeThread === "function" ? { subscribeThread: ds.subscribeThread.bind(ds) } : {}),
+      steerTask: ds.steerTask.bind(ds),
+      messageOrchestrator: ds.messageOrchestrator.bind(ds),
+      tellThread: ds.tellThread.bind(ds),
+    };
+  };
 
   const initialSandboxRole =
     typeof options.sandbox?.policy === "object" ? options.sandbox.policy.role : undefined;
@@ -169,36 +226,96 @@ export function registerWithTransport(
     }
   };
 
+  const writePrintOutput =
+    options.writePrintOutput ??
+    ((text: string, isError: boolean) => {
+      const payload = `${text}\n`;
+      if (isError) {
+        process.stderr.write(payload);
+        return;
+      }
+      // Pi enables stdout takeover in print mode (redirecting process.stdout.write to stderr).
+      // Write directly to fd 1 so callers capturing stdout receive command output.
+      try {
+        writeSync(1, payload);
+      } catch {
+        process.stdout.write(payload);
+      }
+    });
+
+  /**
+   * Deliver `/factory` command output through the channel each Pi session mode displays without
+   * adding read-only command output into the session's model-facing conversation context:
+   * - `tui` / `rpc`: `ctx.ui.notify`
+   * - `json`: `pi.appendEntry` (emits a custom `entry_appended` JSON event; never sent to LLM)
+   * - `print`: sanitized terminal output written to real stdout (fd 1) or stderr
+   */
+  const deliverCommandOutput = (
+    ctx: Pick<ExtensionCommandContext, "ui"> & { mode?: ExtensionContext["mode"] },
+    output: string,
+    ok: boolean,
+    commandName: string,
+  ): void => {
+    if (ctx.mode === "json") {
+      if (typeof pi.appendEntry === "function") {
+        pi.appendEntry("pi-factory-command", { ok, command: commandName, output });
+      } else {
+        ctx.ui.notify(output, ok ? "info" : "error");
+      }
+      return;
+    }
+    if (ctx.mode === "print") {
+      writePrintOutput(sanitizeMultiline(output), !ok);
+      return;
+    }
+    ctx.ui.notify(output, ok ? "info" : "error");
+  };
+
   // 2. Register `/factory` command from the same operations registry plus interactive TUI views.
   const commandNames = operations.filter((op) => op.surfaces.command === true).map((op) => op.name);
   const interactiveNames = INTERACTIVE_COMMANDS.map((cmd) => cmd.name);
+  const allCompletionNames = [...new Set([...commandNames, ...interactiveNames, "help"])];
 
   pi.registerCommand("factory", {
     description: "Factory tasks, gates, cards and interactive board: /factory help",
     getArgumentCompletions: (prefix) =>
-      [...commandNames, ...interactiveNames, "help"]
+      allCompletionNames
         .filter((name) => name.startsWith(prefix.trim()))
         .map((name) => ({ value: name, label: name })),
     handler: async (args: string, ctx: ExtensionCommandContext) => {
       if (disposed) return;
       activeUi = ctx.ui;
-      const [subcommand, firstArg] = splitWords(args);
+      const words = splitWords(args);
+      const [subcommand, firstArg] = words;
 
       if (subcommand === "board" || subcommand === "ui" || subcommand === "dashboard") {
-        const action = await openTaskBoardOverlay(ctx, transport.dataSource, {
+        await openFactoryDashboard(ctx, transport.dataSource, {
           initialState: watch.uiState,
           onStateChange: (patch) => {
             if (!disposed) watch.persistUiState(patch);
           },
+          onRegisterDispose: registerModalDispose,
         });
         if (disposed) return;
-        if (action.action === "answer-card") {
-          await openCardAnswerModal(ctx, transport.dataSource, action.taskKey ? { taskKey: action.taskKey } : {});
-        } else if (action.action === "swap-thread") {
-          await openSwapThreadPicker(ctx, transport.dataSource, action.taskKey ? { taskKey: action.taskKey } : {});
-        }
         await refresh(ctx);
         return;
+      }
+
+      if (subcommand === "thread" && isInteractiveTui(ctx)) {
+        const viewerDataSource = toThreadViewerDataSource();
+        const threadOp = operations.find((op) => op.name === "thread");
+        if (viewerDataSource !== null && threadOp !== undefined) {
+          const parsed = parseCommandArgs(threadOp, words.slice(1));
+          if (parsed.ok) {
+            const parsedInput = parsed.data as { id: string; limit?: number };
+            await openThreadViewer(ctx, viewerDataSource, parsedInput.id, {
+              ...(parsedInput.limit === undefined ? {} : { limit: parsedInput.limit }),
+              onRegisterDispose: registerModalDispose,
+            });
+            if (!disposed) await refresh(ctx);
+            return;
+          }
+        }
       }
 
       if (subcommand === "answer") {
@@ -216,7 +333,7 @@ export function registerWithTransport(
       const result = await transport.runCommand(args);
       if (disposed) return;
       const output = subcommand === undefined || subcommand === "help" ? `${result.text}${INTERACTIVE_HELP_BLOCK}` : result.text;
-      ctx.ui.notify(output, result.ok ? "info" : "error");
+      deliverCommandOutput(ctx, output, result.ok, subcommand ?? "help");
       if (subcommand !== undefined && subcommand !== "help") {
         await refresh(ctx);
       }
@@ -226,6 +343,14 @@ export function registerWithTransport(
   const disposeAll = () => {
     if (disposed) return;
     disposed = true;
+    for (const disposeModal of [...activeModalDisposers]) {
+      try {
+        disposeModal();
+      } catch {
+        // Ignore modal teardown errors during shutdown.
+      }
+    }
+    activeModalDisposers.clear();
     watch.dispose();
     refreshSeq += 1;
     activeUi = null;
@@ -292,6 +417,7 @@ export function registerFactoryExtension(
   const all = commands(operations, services);
   const maxEvents = options.maxRecentEvents ?? 50;
   const eventLog: FactoryEvent[] = [];
+  const localEventListeners = new Set<(event: FactoryEvent) => void>();
 
   const callOperation = async (op: AnyOperation, input: unknown): Promise<string> => {
     const parsed = parseOperationInput(op, input);
@@ -308,9 +434,41 @@ export function registerFactoryExtension(
         ...(filter?.status === undefined ? {} : { status: filter.status }),
       }),
     listProviders: async () => services.host.providers.list(),
+    loadDashboardMeta: async () => ({
+      projects: typeof services.engine.projects === "function" ? services.engine.projects() : [],
+      delegates: typeof services.engine.projectDelegates === "function" ? services.engine.projectDelegates() : [],
+      notes: typeof services.engine.listPersonNotes === "function" ? services.engine.listPersonNotes() : [],
+      threads: typeof services.engine.agentThreads === "function" ? await services.engine.agentThreads() : [],
+      taskActivityStarts:
+        typeof services.engine.taskActivityStarts === "function" ? services.engine.taskActivityStarts() : {},
+    }),
     recentEvents: (taskKey) => (taskKey === undefined ? [...eventLog] : eventLog.filter((ev) => ev.taskKey === taskKey)),
+    subscribeEvents: (onEvent) => {
+      localEventListeners.add(onEvent);
+      return () => {
+        localEventListeners.delete(onEvent);
+      };
+    },
     decideCard: (input) => callOperation(findOp(operations, "decide"), input),
     swapThread: (input) => callOperation(findOp(operations, "swap-thread"), input),
+    pauseTask: (input) => callOperation(findOp(operations, "pause"), input),
+    resumeTask: (input) => callOperation(findOp(operations, "resume"), input),
+    createTask: (input) => callOperation(findOp(operations, "create-task"), input),
+    createTicket: (input) => callOperation(findOp(operations, "create-ticket"), input),
+    readThreadTranscript: (threadId, opts) => services.engine.threadTranscript(threadId, opts ?? {}, null),
+    subscribeThread: async (threadId, onUpdate, opts) => {
+      const sub = await services.engine.subscribeThread(
+        threadId,
+        onUpdate,
+        opts?.limit === undefined ? {} : { limit: opts.limit },
+        null,
+        () => opts?.onClose?.("server_closed"),
+      );
+      return { subscribed: true as const, transcript: sub.transcript, unsubscribe: sub.unsubscribe };
+    },
+    steerTask: (input) => callOperation(findOp(operations, "steer"), input),
+    messageOrchestrator: (input) => callOperation(findOp(operations, "message"), input),
+    tellThread: (input) => callOperation(findOp(operations, "tell"), input),
   };
 
   const sandboxOptions: SandboxOptions = {
@@ -358,6 +516,7 @@ export function registerFactoryExtension(
     () => {
       unsubscribeEvents?.();
       unsubscribeEvents = null;
+      localEventListeners.clear();
     },
   );
 
@@ -365,6 +524,13 @@ export function registerFactoryExtension(
     unsubscribeEvents = services.host.events.subscribe((event) => {
       eventLog.push(event);
       if (eventLog.length > maxEvents) eventLog.splice(0, eventLog.length - maxEvents);
+      for (const listener of [...localEventListeners]) {
+        try {
+          listener(event);
+        } catch {
+          // Ignore listener errors.
+        }
+      }
       handle.watch.deliverEvent(event);
       void handle.refresh();
     });

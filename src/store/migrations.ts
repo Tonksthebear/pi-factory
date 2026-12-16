@@ -519,4 +519,12 @@ export const MIGRATIONS: readonly string[] = [
   )`,
   // 76: snapshot of the submitting orchestrator's model on shaping review gate runs.
   `ALTER TABLE gate_runs ADD COLUMN submitter_model_json TEXT`,
+  // 77: latest delegate Today status note per project (`tell-person`).
+  `CREATE TABLE project_person_notes (
+    project TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+    author_thread_id TEXT,
+    author_label TEXT NOT NULL,
+    body TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+  )`,
 ];

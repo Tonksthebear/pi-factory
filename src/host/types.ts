@@ -84,6 +84,76 @@ export interface ThreadUsage {
   byModel: Record<string, { totalTokens: number; cost: number }>;
 }
 
+/** A tool call emitted by an assistant turn or currently executing in a thread's live state. */
+export interface ThreadToolCall {
+  callId: string;
+  name: string;
+  arguments?: Record<string, unknown>;
+  /** Reported from live tool state or recorded tool result; omitted when only the request is recorded. */
+  status?: "pending" | "running" | "sleeping" | "waiting" | "done" | "error";
+  output?: string;
+  isError?: boolean;
+  durationMs?: number;
+}
+
+/** A single message in a durable thread's transcript (Pi-agnostic). */
+export interface ThreadMessage {
+  id: string;
+  role: "user" | "assistant" | "toolResult" | "system";
+  text: string;
+  thinking?: string;
+  toolCalls?: ThreadToolCall[];
+  toolCallId?: string;
+  toolName?: string;
+  isError?: boolean;
+  stopReason?: string;
+  timestamp?: number;
+}
+
+/** Live execution state of a thread read from durable LiveDoc + InboxDoc state. */
+export interface ThreadLiveState {
+  state: "active" | "idle";
+  queued: number;
+  turns: number;
+  streamingText?: string;
+  streamingThinking?: string;
+  activeTools: ThreadToolCall[];
+  lastFailure: string | null;
+  retry?: { from: number; at: number; error: string } | null;
+}
+
+/** Read-only snapshot of a durable thread's configuration, transcript messages, live state, and usage. */
+export interface ThreadTranscript {
+  threadId: string;
+  providerId: string | null;
+  model: string | null;
+  reasoningLevel: string | null;
+  permissionMode: "accept-edits" | "auto" | "full" | null;
+  messages: ThreadMessage[];
+  hasEarlier: boolean;
+  live: ThreadLiveState;
+  usage: ThreadUsage | null;
+}
+
+export interface ReadThreadTranscriptOptions {
+  /** Maximum number of recent entries to include (default 50, max 500). */
+  limit?: number;
+}
+
+/** Incremental live update emitted when a subscribed thread appends entries or changes live state. */
+export interface ThreadTranscriptUpdate {
+  threadId: string;
+  appendedMessages: ThreadMessage[];
+  live: ThreadLiveState;
+  usage: ThreadUsage | null;
+}
+
+/** Subscription handle returned by ThreadsHost.subscribeThread with an atomic baseline snapshot. */
+export interface ThreadSubscriptionHandle {
+  snapshot: ThreadTranscript;
+  unsubscribe: () => void;
+}
+
 export type StopIfIdleResult = "stopped" | "active" | "gone";
 
 /** Root-anchored protected path rule set shared across host, engine, daemon, and extension. */
@@ -105,6 +175,14 @@ export interface ThreadsHost {
   status(threadId: string): Promise<ThreadStatus | null>;
   config?(threadId: string): Promise<ThreadConfig | null>;
   usage(threadId: string): Promise<ThreadUsage | null>;
+  /** Read a thread's durable transcript snapshot (messages, tool calls, live state, and usage). */
+  readThreadTranscript?(threadId: string, options?: ReadThreadTranscriptOptions): Promise<ThreadTranscript | null>;
+  /** Subscribe to incremental transcript and live-state updates from an atomic snapshot baseline. Returns null if absent. */
+  subscribeThread?(
+    threadId: string,
+    onUpdate: (update: ThreadTranscriptUpdate) => void,
+    options?: ReadThreadTranscriptOptions,
+  ): Promise<ThreadSubscriptionHandle | null>;
   /** Abort the thread's running work and withdraw its queued messages. */
   stop(threadId: string): Promise<void>;
   /**

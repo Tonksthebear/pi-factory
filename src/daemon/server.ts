@@ -8,8 +8,9 @@ import type { Actor } from "../engine/engine.js";
 import { FactoryError, Forbidden } from "../errors.js";
 import type { Factory } from "../factory.js";
 import type { FactoryEvent } from "../host/types.js";
-import { parseOperationInput, runCommandLine, type AnyOperation } from "../operations/registry.js";
+import { parseOperationInput, runCommandWords, splitWords, type AnyOperation } from "../operations/registry.js";
 import { DaemonAlreadyRunningError, DaemonLock } from "./lock.js";
+import { ThreadStreamManager } from "./thread-stream.js";
 import {
   daemonPaths,
   encodeFrame,
@@ -88,10 +89,12 @@ export class DaemonServer {
   readonly #opsByName: Map<string, AnyOperation>;
   readonly #sockets = new Set<Socket>();
   readonly #eventSubscribers = new Map<Socket, EventSubscription>();
+  readonly #threadStreams: ThreadStreamManager;
   readonly #recentEvents: FactoryEvent[] = [];
   readonly #eventQueue: FactoryEvent[] = [];
   #broadcasting = false;
   readonly #unsubscribeEvents: () => void;
+  readonly #unregisterHumanSecret: () => void;
   #closed = false;
 
   private constructor(
@@ -105,6 +108,13 @@ export class DaemonServer {
     this.paths = paths;
     this.startedAt = Date.now();
     this.humanToken = humanToken;
+    this.#unregisterHumanSecret = factory.engine.registerRedactedSecret(humanToken);
+    this.#threadStreams = new ThreadStreamManager({
+      engine: factory.engine,
+      isClosed: () => this.#closed,
+      send: (socket, frame) => this.#send(socket, frame),
+      assertStillAuthorized: (auth, threadId) => this.#assertStillAuthorized(auth, threadId),
+    });
     this.#opsByName = new Map(factory.operations.map((op) => [op.name, op]));
     this.#unsubscribeEvents = factory.host.events.subscribe((event) => {
       this.#eventQueue.push(event);
@@ -270,10 +280,12 @@ export class DaemonServer {
     socket.on("close", () => {
       this.#sockets.delete(socket);
       this.#removeEventSubscriber(socket);
+      this.#threadStreams.removeSocket(socket);
     });
     socket.on("error", () => {
       this.#sockets.delete(socket);
       this.#removeEventSubscriber(socket);
+      this.#threadStreams.removeSocket(socket);
     });
   }
 
@@ -289,6 +301,18 @@ export class DaemonServer {
   #removeEventSubscriber(socket: Socket): void {
     const unreg = this.#detachEventSubscriber(socket);
     unreg?.();
+  }
+
+  #assertStillAuthorized(auth: ResolvedAuth, threadId?: string): void {
+    if (auth.actor !== null) {
+      const verified = this.factory.engine.verifyToken(auth.token);
+      if (verified === null || verified.threadId !== auth.actor.threadId) {
+        throw new Forbidden("Invalid or revoked bearer token.");
+      }
+    }
+    if (threadId !== undefined) {
+      this.factory.engine.assertThreadAccess(auth.actor, threadId);
+    }
   }
 
   /** Commit only the contiguous acknowledged/skipped prefix from the front of `sub.queue`. */
@@ -443,6 +467,20 @@ export class DaemonServer {
         this.#resolveAuth(request);
         return { id: request.id, ok: true, result: { taskKey: this.factory.engine.cardTaskKey(request.cardId) } };
       }
+      case "dashboard_meta": {
+        this.#resolveAuth(request);
+        return {
+          id: request.id,
+          ok: true,
+          result: {
+            projects: this.factory.engine.projects(),
+            delegates: this.factory.engine.projectDelegates(),
+            notes: this.factory.engine.listPersonNotes(),
+            threads: await this.factory.engine.agentThreads(),
+            taskActivityStarts: this.factory.engine.taskActivityStarts(),
+          },
+        };
+      }
       case "protected_paths": {
         const auth = this.#resolveAuth(request);
         const ctx = {
@@ -511,6 +549,27 @@ export class DaemonServer {
         }
         return { id: request.id, ok: true, result: { acked: true } };
       }
+      case "thread_transcript": {
+        const auth = this.#resolveAuth(request);
+        const transcript = await this.factory.engine.threadTranscript(
+          request.threadId,
+          request.limit === undefined ? {} : { limit: request.limit },
+          auth.actor,
+        );
+        // Recheck token validity and thread access after the host read before publishing the snapshot.
+        this.#assertStillAuthorized(auth, request.threadId);
+        return { id: request.id, ok: true, result: transcript };
+      }
+      case "subscribe_thread": {
+        const auth = this.#resolveAuth(request);
+        const result = await this.#threadStreams.subscribe(socket, auth, request.threadId, request.limit);
+        return { id: request.id, ok: true, result };
+      }
+      case "unsubscribe_thread": {
+        const auth = this.#resolveAuth(request);
+        const result = this.#threadStreams.unsubscribe(socket, auth, request.threadId);
+        return { id: request.id, ok: true, result };
+      }
       case "shutdown": {
         const { actor } = this.#resolveAuth(request);
         if (actor !== null) throw new Forbidden("Only the person can shut down pi-factoryd.");
@@ -523,15 +582,19 @@ export class DaemonServer {
         return { id: request.id, ok: true, result: project };
       }
       case "command": {
-        const { actor } = this.#resolveAuth(request);
-        const result = await runCommandLine(this.factory.commands, request.line, actor);
+        const auth = this.#resolveAuth(request);
+        const words = splitWords(request.line);
+        const result = await runCommandWords(this.factory.commands, words, auth.actor);
+        if (words[0] === "thread") {
+          this.#assertStillAuthorized(auth);
+        }
         if (!result.ok) {
           return { id: request.id, ok: false, error: result.text, code: "FACTORY_ERROR" };
         }
         return { id: request.id, ok: true, result: result.text, text: result.text };
       }
       case "op": {
-        const { actor } = this.#resolveAuth(request);
+        const auth = this.#resolveAuth(request);
         const op = this.#opsByName.get(request.name);
         if (op === undefined) {
           throw new FactoryError(`Unknown operation "${request.name}".`);
@@ -540,7 +603,10 @@ export class DaemonServer {
         if (!parsed.ok) {
           throw new FactoryError(parsed.error);
         }
-        const value = await op.execute(parsed.data as never, actor, this.factory);
+        const value = await op.execute(parsed.data as never, auth.actor, this.factory);
+        if (request.name === "thread") {
+          this.#assertStillAuthorized(auth);
+        }
         return { id: request.id, ok: true, result: value, text: op.format(value) };
       }
       default: {
@@ -567,7 +633,9 @@ export class DaemonServer {
     if (this.#closed) return;
     this.#closed = true;
     this.#unsubscribeEvents();
+    this.#unregisterHumanSecret();
     for (const socket of [...this.#eventSubscribers.keys()]) this.#removeEventSubscriber(socket);
+    this.#threadStreams.closeAll();
     try {
       for (const socket of this.#sockets) {
         socket.destroy();

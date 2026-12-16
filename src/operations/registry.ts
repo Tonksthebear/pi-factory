@@ -146,37 +146,61 @@ export function splitWords(line: string): string[] {
   return words;
 }
 
-export function command(op: AnyOperation, services: Services): Command {
+function formatCommandUsage(op: AnyOperation): string {
+  const shape = op.input.shape as Record<string, z.ZodType>;
+  const positionals = (op.positionals ?? []) as string[];
+  return [
+    `/factory ${op.name}`,
+    ...positionals.map((field) => `<${kebab(field)}>`),
+    ...Object.keys(shape)
+      .filter((field) => !positionals.includes(field))
+      .map((field) => `[--${kebab(field)} <value>]`),
+  ].join(" ");
+}
+
+export function parseCommandArgs<I extends z.ZodObject<z.ZodRawShape>>(
+  op: Operation<I, unknown>,
+  argv: readonly string[],
+): { ok: true; data: z.infer<I> } | { ok: false; error: string } {
   const shape = op.input.shape as Record<string, z.ZodType>;
   const positionals = (op.positionals ?? []) as string[];
   const fieldOf = new Map(Object.keys(shape).map((field) => [kebab(field), field]));
-  const usage = [`/factory ${op.name}`, ...positionals.map((field) => `<${kebab(field)}>`), ...Object.keys(shape).filter((field) => !positionals.includes(field)).map((field) => `[--${kebab(field)} <value>]`)].join(" ");
+  const usage = formatCommandUsage(op);
+  const raw: Record<string, unknown> = {};
+  const bare: string[] = [];
+  try {
+    for (let index = 0; index < argv.length; index += 1) {
+      const word = argv[index]!;
+      if (!word.startsWith("--")) {
+        bare.push(word);
+        continue;
+      }
+      const field = fieldOf.get(word.slice(2));
+      if (field === undefined) return { ok: false, error: `Unknown option ${word}. Usage: ${usage}` };
+      const isFlag =
+        unwrap(shape[field]!) instanceof z.ZodBoolean &&
+        (argv[index + 1] === undefined || argv[index + 1]!.startsWith("--"));
+      raw[field] = isFlag ? true : coerce(shape[field]!, argv[++index] ?? "", raw[field]);
+    }
+    if (bare.length > positionals.length) return { ok: false, error: `Too many arguments. Usage: ${usage}` };
+    bare.forEach((value, index) => (raw[positionals[index]!] = coerce(shape[positionals[index]!]!, value, undefined)));
+  } catch (error) {
+    return { ok: false, error: `A value is not valid JSON: ${(error as Error).message}` };
+  }
+  const parsed = op.input.safeParse(raw);
+  if (!parsed.success) return { ok: false, error: `The input is not valid: ${issuesText(parsed.error)}\nUsage: ${usage}` };
+  return { ok: true, data: parsed.data as z.infer<I> };
+}
+
+export function command(op: AnyOperation, services: Services): Command {
+  const usage = formatCommandUsage(op);
   return {
     name: op.name,
     summary: op.summary,
     usage,
     async run(argv, by) {
-      const raw: Record<string, unknown> = {};
-      const bare: string[] = [];
-      try {
-        for (let index = 0; index < argv.length; index += 1) {
-          const word = argv[index]!;
-          if (!word.startsWith("--")) {
-            bare.push(word);
-            continue;
-          }
-          const field = fieldOf.get(word.slice(2));
-          if (field === undefined) return { ok: false, text: `Unknown option ${word}. Usage: ${usage}` };
-          const isFlag = unwrap(shape[field]!) instanceof z.ZodBoolean && (argv[index + 1] === undefined || argv[index + 1]!.startsWith("--"));
-          raw[field] = isFlag ? true : coerce(shape[field]!, argv[++index] ?? "", raw[field]);
-        }
-        if (bare.length > positionals.length) return { ok: false, text: `Too many arguments. Usage: ${usage}` };
-        bare.forEach((value, index) => (raw[positionals[index]!] = coerce(shape[positionals[index]!]!, value, undefined)));
-      } catch (error) {
-        return { ok: false, text: `A value is not valid JSON: ${(error as Error).message}` };
-      }
-      const parsed = op.input.safeParse(raw);
-      if (!parsed.success) return { ok: false, text: `The input is not valid: ${issuesText(parsed.error)}\nUsage: ${usage}` };
+      const parsed = parseCommandArgs(op, argv);
+      if (!parsed.ok) return { ok: false, text: parsed.error };
       try {
         return { ok: true, text: op.format(await op.execute(parsed.data, by, services)) };
       } catch (error) {
@@ -192,15 +216,20 @@ export function commands(operations: readonly AnyOperation[], services: Services
   return new Map(operations.filter((op) => onSurface(op.surfaces.command)).map((op) => [op.name, command(op, services)]));
 }
 
-/** Run one `/factory` line: the first word names the operation. */
-export async function runCommandLine(all: Map<string, Command>, line: string, by: Actor): Promise<CommandResult> {
-  const [name, ...argv] = splitWords(line);
+/** Run one parsed `/factory` command word list: the first word names the operation. */
+export async function runCommandWords(all: Map<string, Command>, words: readonly string[], by: Actor): Promise<CommandResult> {
+  const [name, ...argv] = words;
   if (name === undefined || name === "help") {
     return { ok: true, text: [...all.values()].map((each) => `${each.usage}\n    ${each.summary}`).join("\n") };
   }
   const found = all.get(name);
   if (found === undefined) return { ok: false, text: `There is no /factory ${name}. Try /factory help.` };
   return found.run(argv, by);
+}
+
+/** Run one `/factory` line: the first word names the operation. */
+export async function runCommandLine(all: Map<string, Command>, line: string, by: Actor): Promise<CommandResult> {
+  return runCommandWords(all, splitWords(line), by);
 }
 
 // ── parity ──────────────────────────────────────────────────────────────────────────────────────────────────────
