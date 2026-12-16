@@ -7,14 +7,20 @@ import { homedir } from "node:os";
 import { join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { loosens, parsePipeline, type Pipeline } from "../engine/pipeline.js";
+import { matchedProtectedPaths } from "../engine/settings.js";
 import {
   buildSandboxedShellCommandString,
   canonicalOrResolve,
   canonicalOrResolveWithParent,
   isInsideProtectedDir,
+  isOutsideRelative,
+  resolveProtectedWriteSubpaths,
   SandboxUnavailableError,
   type SandboxCommandOptions,
 } from "../host/sandbox.js";
+import type { ProtectedPathRuleSet } from "../host/types.js";
+
+export type { ProtectedPathRuleSet };
 
 export type SessionRole = "human" | "worker" | "reviewer" | "delegate";
 
@@ -38,8 +44,10 @@ export interface SandboxPolicy {
   cwd: string;
   /** Directories that tools must never read or write (for example the daemon data directory). */
   protectedDirs: readonly string[];
-  /** Relative path prefixes or glob patterns (for example ".github/**", "migrations/") that tools must not modify. */
+  /** Relative path prefixes or glob patterns (for example ".github/**", "migrations/") rooted at `cwd`. */
   protectedPaths: readonly string[];
+  /** Root-anchored protected path rule sets (e.g. repository or worktree roots for subdirectory sessions). */
+  protectedPathRules?: readonly ProtectedPathRuleSet[];
   /** Task keys owned by the current worker thread, used for in-harness self-judging blocks. */
   ownTaskKeys: readonly string[];
   /** Project IDs owned by the current worker thread, used to block check-command tampering. */
@@ -50,6 +58,10 @@ export interface SandboxPolicy {
   resolveCardTaskKey?: (cardId: string) => string | undefined | Promise<string | undefined>;
   /** Optional task-key to current Pipeline resolver for gate-loosening checks on `factory_set_pipeline`. */
   resolveTaskPipeline?: (taskKey: string) => Pipeline | undefined | Promise<Pipeline | undefined>;
+  /** Optional dynamic protected-paths resolver (rooted at cwd). */
+  resolveProtectedPaths?: (cwd: string) => readonly string[] | Promise<readonly string[]>;
+  /** Optional dynamic root-anchored protected-path rule resolver (from PIF-7 project/task settings). */
+  resolveProtectedPathRules?: (cwd: string) => readonly ProtectedPathRuleSet[] | Promise<readonly ProtectedPathRuleSet[]>;
   /** Optional OS sandbox platform/binary overrides for testing fail-closed behavior. */
   sandboxCommandOptions?: SandboxCommandOptions;
 }
@@ -62,7 +74,15 @@ export interface SandboxOptions {
 }
 
 const REVIEWER_ALLOWED_FACTORY_TOOLS = new Set(["factory_get_task", "factory_review"]);
-const WORKER_OWNERSHIP_TOOLS = new Set(["factory_decide", "factory_cancel", "factory_set_pipeline", "factory_set_check"]);
+const WORKER_OWNERSHIP_TOOLS = new Set([
+  "factory_decide",
+  "factory_cancel",
+  "factory_amend",
+  "factory_pause",
+  "factory_resume",
+  "factory_set_pipeline",
+  "factory_set_check",
+]);
 const PI_UNICODE_SPACES = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g;
 const PI_NARROW_NO_BREAK_SPACE = "\u202F";
 
@@ -115,64 +135,24 @@ export function resolvePiReadPathCandidates(inputPath: string, cwd: string, home
   return [...unique];
 }
 
-function globToRegex(pattern: string): RegExp {
-  const normalized = normalizePathSlashes(pattern).replace(/\/+$/, "");
-  let regex = "^";
-  for (let i = 0; i < normalized.length; i += 1) {
-    const ch = normalized[i]!;
-    if (ch === "*" && normalized[i + 1] === "*") {
-      regex += ".*";
-      i += 1;
-      if (normalized[i + 1] === "/") i += 1;
-    } else if (ch === "*") {
-      regex += "[^/]*";
-    } else if (ch === "?") {
-      regex += "[^/]";
-    } else if (/[.+^${}()|[\]\\]/.test(ch)) {
-      regex += `\\${ch}`;
-    } else {
-      regex += ch;
-    }
-  }
-  regex += "(?:$|/.*)";
-  return new RegExp(regex);
-}
-
 /**
  * Return the first matching protected path rule for `targetPath`, or null if allowed.
- * Applies Pi's path normalization (`@`, `~`, unicode spaces, `file://`) and resolves symlinks before matching.
+ * Applies Pi's path normalization (`@`, `~`, unicode spaces, `file://`), resolves symlinks, and reuses the shared
+ * gate matcher (`matchedProtectedPaths`) relative to `ruleRoot` (defaulting to `cwd`).
  */
-export function matchProtectedPath(targetPath: string, cwd: string, protectedPaths: readonly string[]): string | null {
+export function matchProtectedPath(
+  targetPath: string,
+  cwd: string,
+  protectedPaths: readonly string[],
+  ruleRoot: string = cwd,
+): string | null {
   if (protectedPaths.length === 0) return null;
   const canonicalCwd = canonicalOrResolve(cwd);
+  const canonicalRoot = canonicalOrResolve(ruleRoot);
   const resolvedTarget = normalizePiToolPath(targetPath, canonicalCwd);
-  const rel = normalizePathSlashes(relative(canonicalCwd, resolvedTarget));
-  if (rel.startsWith("..") || rel.startsWith("/")) return null;
-  for (const rule of protectedPaths) {
-    const trimmed = rule.trim();
-    if (trimmed === "") continue;
-    if (globToRegex(trimmed).test(rel)) return trimmed;
-  }
-  return null;
-}
-
-/**
- * Convert protected path rules to resolved absolute subpaths enforceable by the OS kernel sandbox.
- * Returns null if any rule uses a non-prefix wildcard (for example "*.env") that Seatbelt subpath rules cannot express.
- */
-function resolveProtectedWriteSubpaths(cwd: string, protectedPaths: readonly string[]): string[] | null {
-  const canonicalCwd = canonicalOrResolve(cwd);
-  const subpaths: string[] = [];
-  for (const rule of protectedPaths) {
-    const trimmed = normalizePathSlashes(rule.trim());
-    if (trimmed === "") continue;
-    const stripped = trimmed.replace(/\/\*\*$/, "").replace(/\/+$/, "");
-    if (stripped === "" || /[*?]/.test(stripped)) {
-      return null;
-    }
-    subpaths.push(canonicalOrResolveWithParent(stripped, canonicalCwd));
-  }
-  return subpaths;
+  const rel = normalizePathSlashes(relative(canonicalRoot, resolvedTarget));
+  if (rel === "" || isOutsideRelative(rel)) return null;
+  return matchedProtectedPaths([rel], protectedPaths)[0]?.glob ?? null;
 }
 
 function extractPathFromInput(input: Record<string, unknown>): string | null {
@@ -214,13 +194,46 @@ export function resolveSandboxPolicy(overrides?: Partial<SandboxPolicy>, env: No
     cwd: overrides?.cwd ?? process.cwd(),
     protectedDirs: overrides?.protectedDirs ?? envProtectedDirs,
     protectedPaths: overrides?.protectedPaths ?? envProtectedPaths,
+    ...(overrides?.protectedPathRules === undefined ? {} : { protectedPathRules: overrides.protectedPathRules }),
     ownTaskKeys: overrides?.ownTaskKeys ?? envOwnTasks,
     ownProjectIds: overrides?.ownProjectIds ?? envOwnProjects,
     ...(overrides?.resolveLiveOwnership === undefined ? {} : { resolveLiveOwnership: overrides.resolveLiveOwnership }),
     ...(overrides?.resolveCardTaskKey === undefined ? {} : { resolveCardTaskKey: overrides.resolveCardTaskKey }),
     ...(overrides?.resolveTaskPipeline === undefined ? {} : { resolveTaskPipeline: overrides.resolveTaskPipeline }),
+    ...(overrides?.resolveProtectedPaths === undefined ? {} : { resolveProtectedPaths: overrides.resolveProtectedPaths }),
+    ...(overrides?.resolveProtectedPathRules === undefined ? {} : { resolveProtectedPathRules: overrides.resolveProtectedPathRules }),
     ...(overrides?.sandboxCommandOptions === undefined ? {} : { sandboxCommandOptions: overrides.sandboxCommandOptions }),
   };
+}
+
+function mergeRuleSets(
+  base: readonly ProtectedPathRuleSet[] | undefined,
+  extra: readonly ProtectedPathRuleSet[],
+): ProtectedPathRuleSet[] {
+  const byRoot = new Map<string, Set<string>>();
+  for (const set of [...(base ?? []), ...extra]) {
+    let bucket = byRoot.get(set.root);
+    for (const p of set.paths) {
+      const trimmed = p.trim();
+      if (trimmed === "") continue;
+      if (bucket === undefined) {
+        bucket = new Set<string>();
+        byRoot.set(set.root, bucket);
+      }
+      bucket.add(trimmed);
+    }
+  }
+  return [...byRoot.entries()].map(([root, paths]) => ({ root, paths: [...paths] }));
+}
+
+function mergeProtectedPaths(base: readonly string[], extra: readonly string[]): string[] {
+  if (extra.length === 0) return [...base];
+  const merged = new Set<string>(base);
+  for (const item of extra) {
+    const trimmed = item.trim();
+    if (trimmed !== "") merged.add(trimmed);
+  }
+  return [...merged];
 }
 
 function evaluateFileAndShellGuards(
@@ -279,31 +292,42 @@ function evaluateFileAndShellGuards(
     }
   }
 
-  // 3. Protected-path guards (blocks writes and edits on Pi-normalized & symlink-resolved paths).
-  if (policy.protectedPaths.length > 0 && (tool === "write" || tool === "edit")) {
+  const allRuleSets: ProtectedPathRuleSet[] = [
+    ...(policy.protectedPaths.length > 0 ? [{ root: policy.cwd, paths: policy.protectedPaths }] : []),
+    ...(policy.protectedPathRules ?? []),
+  ];
+
+  // 3. Protected-path guards (blocks writes and edits on Pi-normalized & symlink-resolved paths relative to each rule root).
+  if (allRuleSets.length > 0 && (tool === "write" || tool === "edit")) {
     const targetPath = extractPathFromInput(input);
     if (targetPath !== null) {
-      const matched = matchProtectedPath(targetPath, policy.cwd, policy.protectedPaths);
-      if (matched !== null) {
-        return { block: true, reason: `Blocked ${tool}: "${targetPath}" matches protected path "${matched}".` };
+      for (const ruleSet of allRuleSets) {
+        const matched = matchProtectedPath(targetPath, policy.cwd, ruleSet.paths, ruleSet.root);
+        if (matched !== null) {
+          return { block: true, reason: `Blocked ${tool}: "${targetPath}" matches protected path "${matched}".` };
+        }
       }
     }
   }
 
   // 4. Enforce protected directories and protected paths for shell execution at the OS kernel level.
-  if (policy.protectedDirs.length > 0 || policy.protectedPaths.length > 0) {
+  if (policy.protectedDirs.length > 0 || allRuleSets.length > 0) {
     if (tool === "powershell") {
       return { block: true, reason: "Blocked powershell: OS protected-path shell sandbox is unavailable for powershell." };
     }
     if (tool === "bash") {
       const command = extractCommandFromInput(input);
       if (command !== null) {
-        const protectedWritePaths = resolveProtectedWriteSubpaths(policy.cwd, policy.protectedPaths);
-        if (protectedWritePaths === null) {
-          return {
-            block: true,
-            reason: "Blocked bash: protectedPaths contains a wildcard pattern that cannot be enforced by the OS shell sandbox.",
-          };
+        const protectedWritePaths: string[] = [];
+        for (const ruleSet of allRuleSets) {
+          const resolved = resolveProtectedWriteSubpaths(ruleSet.root, ruleSet.paths);
+          if (resolved === null) {
+            return {
+              block: true,
+              reason: "Blocked bash: protectedPaths contains a wildcard pattern that cannot be enforced by the OS shell sandbox.",
+            };
+          }
+          protectedWritePaths.push(...resolved);
         }
         try {
           input.command = buildSandboxedShellCommandString(
@@ -346,10 +370,11 @@ function evaluateWorkerSelfJudgingSync(
       }
     }
   }
-  if (tool === "factory_cancel") {
+  if (tool === "factory_cancel" || tool === "factory_amend" || tool === "factory_pause" || tool === "factory_resume") {
     const key = typeof input.key === "string" ? input.key : undefined;
     if (key !== undefined && ownTaskKeys.includes(key)) {
-      return { block: true, reason: `Blocked factory_cancel: a worker thread cannot cancel its own task (${key}).` };
+      const verb = tool.replace("factory_", "");
+      return { block: true, reason: `Blocked ${tool}: a worker thread cannot ${verb} its own task (${key}).` };
     }
   }
   if (tool === "factory_set_pipeline") {
@@ -396,7 +421,26 @@ export function evaluateToolCall(event: Pick<ToolCallEvent, "toolName" | "input"
     };
   }
 
-  const fileOrShellBlock = evaluateFileAndShellGuards(tool, input, policy);
+  let effectivePolicy = policy;
+  if (tool === "write" || tool === "edit" || tool === "bash" || tool === "powershell") {
+    if (policy.resolveProtectedPaths !== undefined) {
+      const resolved = policy.resolveProtectedPaths(policy.cwd);
+      if (Array.isArray(resolved) && resolved.length > 0) {
+        effectivePolicy = { ...effectivePolicy, protectedPaths: mergeProtectedPaths(effectivePolicy.protectedPaths, resolved) };
+      }
+    }
+    if (policy.resolveProtectedPathRules !== undefined) {
+      const resolvedRules = policy.resolveProtectedPathRules(policy.cwd);
+      if (Array.isArray(resolvedRules) && resolvedRules.length > 0) {
+        effectivePolicy = {
+          ...effectivePolicy,
+          protectedPathRules: mergeRuleSets(effectivePolicy.protectedPathRules, resolvedRules),
+        };
+      }
+    }
+  }
+
+  const fileOrShellBlock = evaluateFileAndShellGuards(tool, input, effectivePolicy);
   if (fileOrShellBlock !== undefined) return fileOrShellBlock;
 
   if (policy.role === "worker") {
@@ -447,7 +491,37 @@ export async function evaluateToolCallAsync(
     };
   }
 
-  const fileOrShellBlock = evaluateFileAndShellGuards(tool, input, policy);
+  let effectivePolicy = policy;
+  if (tool === "write" || tool === "edit" || tool === "bash" || tool === "powershell") {
+    if (policy.resolveProtectedPaths !== undefined) {
+      try {
+        const dynamicPaths = await policy.resolveProtectedPaths(policy.cwd);
+        if (dynamicPaths.length > 0) {
+          effectivePolicy = {
+            ...effectivePolicy,
+            protectedPaths: mergeProtectedPaths(effectivePolicy.protectedPaths, dynamicPaths),
+          };
+        }
+      } catch {
+        // Fall back to static/env protected paths if dynamic lookup is unavailable.
+      }
+    }
+    if (policy.resolveProtectedPathRules !== undefined) {
+      try {
+        const dynamicRules = await policy.resolveProtectedPathRules(policy.cwd);
+        if (dynamicRules.length > 0) {
+          effectivePolicy = {
+            ...effectivePolicy,
+            protectedPathRules: mergeRuleSets(effectivePolicy.protectedPathRules, dynamicRules),
+          };
+        }
+      } catch {
+        // Fall back to static/env protected paths if dynamic lookup is unavailable.
+      }
+    }
+  }
+
+  const fileOrShellBlock = evaluateFileAndShellGuards(tool, input, effectivePolicy);
   if (fileOrShellBlock !== undefined) return fileOrShellBlock;
 
   if (policy.role === "worker" && (tool === "factory_review" || WORKER_OWNERSHIP_TOOLS.has(tool))) {

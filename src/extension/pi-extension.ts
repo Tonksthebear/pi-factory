@@ -333,6 +333,13 @@ export function registerFactoryExtension(
             return undefined;
           }
         },
+        resolveProtectedPathRules: (cwd: string) => {
+          try {
+            return services.engine.protectedPathRulesFor({ cwd });
+          } catch {
+            return [];
+          }
+        },
         ...base,
       };
     },

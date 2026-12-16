@@ -86,14 +86,22 @@ export interface ThreadUsage {
 
 export type StopIfIdleResult = "stopped" | "active" | "gone";
 
+/** Root-anchored protected path rule set shared across host, engine, daemon, and extension. */
+export interface ProtectedPathRuleSet {
+  root: string;
+  paths: readonly string[];
+}
+
 export interface ThreadsHost {
   /** Create a thread durably (its agent, model, tools and working directory) and return its id. */
   create(spec: ThreadSpec): Promise<string>;
   /**
-   * Durably admit a message: it starts a run when the thread is idle, else it queues behind the running work. A second
-   * send with the same `requestId` admits nothing new, so a delivery retried after a crash is not doubled.
+   * Durably admit a message: it starts a run when the thread is idle, else it queues (or steers when mode is "steer")
+   * behind the running work. A second send with the same `requestId` admits nothing new.
    */
-  send(threadId: string, text: string, options?: { requestId?: string }): Promise<void>;
+  send(threadId: string, text: string, options?: { requestId?: string; mode?: "queue" | "steer" }): Promise<void>;
+  /** Subscribe to durable thread run completions (used for stop-card opening and unanswered card escalation). */
+  onThreadIdle?(listener: (threadId: string) => void): () => void;
   status(threadId: string): Promise<ThreadStatus | null>;
   config?(threadId: string): Promise<ThreadConfig | null>;
   usage(threadId: string): Promise<ThreadUsage | null>;
@@ -106,6 +114,8 @@ export interface ThreadsHost {
   stopIfIdle(threadId: string): Promise<StopIfIdleResult>;
   /** Supply per-thread environment variables (such as vouched bearer tokens) to a thread's execution environment. */
   setThreadEnv?(resolver: (threadId: string) => Record<string, string> | undefined): void;
+  /** Supply structured root-anchored protected path rules to a durable thread's execution environment. */
+  setThreadProtectedPaths?(resolver: (threadId: string) => ProtectedPathRuleSet[] | undefined): void;
   /** Enable durable task scheduling after tools and env resolvers are registered. */
   resume?(): void;
   /**
@@ -114,6 +124,8 @@ export interface ThreadsHost {
    * continue. Multiple reasons can hold the same thread; it only releases once all reasons are cleared via `unhold`.
    */
   hold?(threadId: string, reason?: string): void | Promise<void>;
+  /** Whether a thread is currently held under any hold reason. */
+  isHeld?(threadId: string): boolean;
   /** Release one hold `reason` for a thread; resumes its preserved run and `pi.inbox` once no reasons remain. */
   unhold?(threadId: string, reason?: string): void;
   /** Release `reason` from every thread currently holding it (even if task bindings changed while held). */
@@ -210,10 +222,14 @@ export interface ProvidersHost {
 }
 
 export interface FactoryEvent {
+  id?: number;
   taskKey: string | null;
   kind: string;
+  actor?: string;
   body: string;
   at: number;
+  /** Optional delivery mode hint for interactive Pi watch notices (`pi.sendMessage`). */
+  deliverAs?: "steer" | "followUp" | "nextTurn";
 }
 
 export interface EventsHost {

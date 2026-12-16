@@ -26,7 +26,7 @@ import type {
   TransferredWatch,
 } from "../store/store.js";
 import { modelFamily, parseExpandedPipeline, type Pipeline, type QuestionItem, type Stage } from "./pipeline.js";
-import { reviewerInstructions, reviewMessage, stageMessage, workerInstructions } from "./prompts.js";
+import { orchestratorInstructions, reviewerInstructions, reviewMessage, shapingPrompt, stageMessage, workerInstructions } from "./prompts.js";
 import type { StopManager } from "./stops.js";
 
 export const SWAP_ROLES = ["worker", "respondent", "orchestrator", "delegate", "lead"] as const;
@@ -142,6 +142,14 @@ export interface RoleSwapDeps {
   issueToken: (threadId: string, role: string) => string;
   refuseOwn: (by: SwapActor, on: { projectId: string } | { task: TaskRow }, what: string) => void;
   refuseLoosening: (by: SwapActor, on: { projectId: string } | { task: TaskRow }, what: string) => void;
+  onRoleAdopted?: (info: {
+    role: SwapRole;
+    fromThreadId: string;
+    toThreadId: string;
+    taskKey: string | null;
+    projectId: string;
+    sliceId: number | null;
+  }) => void;
 }
 
 interface SwapMeta {
@@ -1095,13 +1103,13 @@ export function createRoleSwap(deps: RoleSwapDeps) {
         }
         const roleOverrides = parseRoleAgents(store.projectRoleAgents(swap.project_id)).orchestrator;
         const newThreadId = await host.threads.create({
-          role: "any",
+          role: "orchestrator",
           title: `${task.key} orchestrator: ${task.title}`,
           model,
           ...(roleOverrides?.reasoningLevel === undefined ? {} : { reasoningLevel: roleOverrides.reasoningLevel }),
           ...(roleOverrides?.permissionMode === undefined ? {} : { permissionMode: roleOverrides.permissionMode }),
           cwd: task.checkout_path ?? project.repo_path,
-          instructions: `You are the Factory orchestrator for ${task.key}.`,
+          instructions: task.phase === "shaping" ? orchestratorInstructions() : `You are the Factory orchestrator for ${task.key}.`,
           creationKey: `swap:${swapId}`,
         });
         const adopted = deps.atomic(() => {
@@ -1112,11 +1120,25 @@ export function createRoleSwap(deps: RoleSwapDeps) {
             return false;
           }
           deps.issueToken(newThreadId, "orchestrator");
+          store.retireThread(swap.from_thread_id);
+          store.linkThread(newThreadId, task.key, "orchestrator", nowTask.stage_index);
           store.updateTask(task.key, { orchestrator_thread_id: newThreadId });
+          deps.onRoleAdopted?.({
+            role: "orchestrator",
+            fromThreadId: swap.from_thread_id,
+            toThreadId: newThreadId,
+            taskKey: task.key,
+            projectId: swap.project_id,
+            sliceId: null,
+          });
           const reservedIds = JSON.parse(curSwap.reserved_watch_ids_json) as string[];
           const moved = store.moveSelectedWatches(swap.from_thread_id, newThreadId, reservedIds);
           store.completeRoleSwap(swapId, newThreadId, moved);
-          deps.message(task.key, newThreadId, `You are taking over as orchestrator for ${task.key} from thread ${swap.from_thread_id}. Reason: ${swap.reason}`, "orchestrator");
+          const handoff =
+            nowTask.phase === "shaping"
+              ? `You are taking over as shaping orchestrator for ${task.key} from thread ${swap.from_thread_id}. Reason: ${swap.reason}\n\n${shapingPrompt(nowTask, project.repo_path)}`
+              : `You are taking over as orchestrator for ${task.key} from thread ${swap.from_thread_id}. Reason: ${swap.reason}`;
+          deps.message(task.key, newThreadId, handoff, "orchestrator");
           deps.event(task.key, "swap_adopted", "factory", `Adopted replacement orchestrator ${newThreadId} (${swap.provider_id} ${swap.model}) for ${task.key}.`);
           return true;
         });
@@ -1150,12 +1172,36 @@ export function createRoleSwap(deps: RoleSwapDeps) {
           }
           deps.issueToken(newThreadId, "delegate");
           store.setProjectDelegate(swap.project_id, newThreadId, model);
+          deps.onRoleAdopted?.({
+            role: "delegate",
+            fromThreadId: swap.from_thread_id,
+            toThreadId: newThreadId,
+            taskKey: null,
+            projectId: swap.project_id,
+            sliceId: null,
+          });
           // Transfer project-scoped task leads and slice leads from the old delegate; leave other projects untouched.
           for (const ledTask of store.tasksLedBy(swap.from_thread_id, swap.project_id)) {
             store.setTaskLead(ledTask.key, newThreadId);
+            deps.onRoleAdopted?.({
+              role: "lead",
+              fromThreadId: swap.from_thread_id,
+              toThreadId: newThreadId,
+              taskKey: ledTask.key,
+              projectId: swap.project_id,
+              sliceId: null,
+            });
           }
           for (const ledSlice of store.slicesLedBy(swap.from_thread_id, swap.project_id)) {
             store.setSliceLead(ledSlice.id, newThreadId);
+            deps.onRoleAdopted?.({
+              role: "lead",
+              fromThreadId: swap.from_thread_id,
+              toThreadId: newThreadId,
+              taskKey: null,
+              projectId: swap.project_id,
+              sliceId: ledSlice.id,
+            });
           }
           const { selected, retained } = classifyDelegateWatches(swap.from_thread_id, swap.project_id, swapId);
           const moved = store.moveSelectedWatches(swap.from_thread_id, newThreadId, selected);
@@ -1209,6 +1255,14 @@ export function createRoleSwap(deps: RoleSwapDeps) {
             }
             deps.issueToken(newThreadId, "lead");
             store.setSliceLead(nowSlice.id, newThreadId);
+            deps.onRoleAdopted?.({
+              role: "lead",
+              fromThreadId: swap.from_thread_id,
+              toThreadId: newThreadId,
+              taskKey: null,
+              projectId: swap.project_id,
+              sliceId: nowSlice.id,
+            });
           } else {
             const nowTask = store.task(swap.task_key!);
             if (nowTask === null || ENDED.has(nowTask.phase) || nowTask.lead_thread_id !== swap.from_thread_id || nowTask.lead_gen !== meta.leadGen) {
@@ -1217,6 +1271,14 @@ export function createRoleSwap(deps: RoleSwapDeps) {
             }
             deps.issueToken(newThreadId, "lead");
             store.setTaskLead(nowTask.key, newThreadId);
+            deps.onRoleAdopted?.({
+              role: "lead",
+              fromThreadId: swap.from_thread_id,
+              toThreadId: newThreadId,
+              taskKey: nowTask.key,
+              projectId: swap.project_id,
+              sliceId: null,
+            });
           }
           const reservedIds = JSON.parse(curSwap.reserved_watch_ids_json) as string[];
           const moved = store.moveSelectedWatches(swap.from_thread_id, newThreadId, reservedIds);

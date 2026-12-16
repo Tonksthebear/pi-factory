@@ -2,7 +2,7 @@
 // turn, queued message and running tool call is committed before it shows (pi.agent, pi.inbox, pi.live, pi.usage), so
 // the Factory reads a thread's exact active/idle state from storage, also after a restart. This is the only module
 // that imports the durable runtime; the engine sees ThreadsHost, AgentsHost and ProvidersHost.
-import { dirname } from "node:path";
+import { dirname, relative } from "node:path";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import type { Models, ModelThinkingLevel } from "@earendil-works/pi-ai";
 import {
@@ -30,9 +30,18 @@ import { ExecutionError, FileError, err, type ExecutionEnv, type ShellExecOption
 import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { CodingTools } from "@earendil-works/pi-durable/tools";
+import { matchedProtectedPaths } from "../engine/settings.js";
 import { RetiredThreadError } from "../errors.js";
-import { buildSandboxedCommand, canonicalOrResolve, isInsideProtectedDir, SandboxUnavailableError } from "./sandbox.js";
-import type { AgentTool, AgentsHost, ProviderModels, ProvidersHost, StopIfIdleResult, ThreadConfig, ThreadSpec, ThreadStatus, ThreadsHost, ThreadUsage } from "./types.js";
+import {
+  buildSandboxedCommand,
+  canonicalOrResolve,
+  canonicalOrResolveWithParent,
+  isInsideProtectedDir,
+  isOutsideRelative,
+  resolveProtectedWriteSubpaths,
+  SandboxUnavailableError,
+} from "./sandbox.js";
+import type { AgentTool, AgentsHost, ProtectedPathRuleSet, ProviderModels, ProvidersHost, StopIfIdleResult, ThreadConfig, ThreadSpec, ThreadStatus, ThreadsHost, ThreadUsage } from "./types.js";
 
 /** The extension that carries the Factory's agent tools; reinstalled under this name when a tool is registered. */
 const FACTORY_EXTENSION = "pi-factory";
@@ -111,14 +120,42 @@ const toConversationId = (threadId: string): ConversationId | null => {
 
 /**
  * Wraps NodeExecutionEnv so worker coding tools and shell subprocesses cannot read or modify files inside the
- * Factory daemon's dataDir (human token, SQLite stores) and so bash commands always override PI_FACTORY_HUMAN_TOKEN
- * to empty string even when pi-durable's getShellEnv merges process.env back in. Fails closed if the platform lacks
- * a supported OS shell sandbox.
+ * Factory daemon's dataDir (human token, SQLite stores), cannot modify project protected-paths (structured rule sets,
+ * preserving globs with commas or braces), and so bash commands always override PI_FACTORY_HUMAN_TOKEN to empty string.
+ * Fails closed if the platform lacks a supported OS shell sandbox or if a glob cannot be expressed in Seatbelt.
  */
-function createIsolatedEnv(inner: NodeExecutionEnv, protectedDir: string, extraEnv: Record<string, string>): ExecutionEnv {
+function createIsolatedEnv(
+  inner: NodeExecutionEnv,
+  protectedDir: string,
+  extraEnv: Record<string, string>,
+  protectedRuleSets: readonly ProtectedPathRuleSet[],
+): ExecutionEnv {
   const protectedRoot = canonicalOrResolve(protectedDir);
+  const normalizedSets = protectedRuleSets
+    .map((set) => ({ root: canonicalOrResolve(set.root), paths: set.paths.filter((p) => p.trim() !== "") }))
+    .filter((set) => set.paths.length > 0);
+
   const isProtected = (targetPath: string): boolean => isInsideProtectedDir(targetPath, inner.cwd, protectedRoot);
+  const matchProtectedWrite = (targetPath: string): string | null => {
+    if (normalizedSets.length === 0) return null;
+    const resolved = canonicalOrResolveWithParent(targetPath, inner.cwd);
+    for (const set of normalizedSets) {
+      const rel = relative(set.root, resolved).replace(/\\/g, "/");
+      if (rel === "" || isOutsideRelative(rel)) continue;
+      const hit = matchedProtectedPaths([rel], set.paths)[0]?.glob ?? null;
+      if (hit !== null) return hit;
+    }
+    return null;
+  };
   const denied = <T = never>(targetPath: string) => Promise.resolve(err<T, FileError>(new FileError("permission_denied", `Access to Factory daemon directory is denied: ${targetPath}`, targetPath)));
+  const deniedWrite = <T = never>(targetPath: string, glob: string) =>
+    Promise.resolve(err<T, FileError>(new FileError("permission_denied", `Write to protected path "${targetPath}" (matches "${glob}") is denied.`, targetPath)));
+  const guardWrite = <T>(targetPath: string, work: () => Promise<T>): Promise<T> => {
+    if (isProtected(targetPath)) return denied(targetPath) as unknown as Promise<T>;
+    const hit = matchProtectedWrite(targetPath);
+    if (hit !== null) return deniedWrite(targetPath, hit) as unknown as Promise<T>;
+    return work();
+  };
 
   return {
     get id() {
@@ -133,7 +170,25 @@ function createIsolatedEnv(inner: NodeExecutionEnv, protectedDir: string, extraE
     exec: (command, options: ShellExecOptions | undefined, ctx) => {
       let wrappedCommand: readonly string[];
       try {
-        wrappedCommand = buildSandboxedCommand(command, protectedRoot);
+        const protectedWritePaths: string[] = [];
+        for (const set of normalizedSets) {
+          const resolved = resolveProtectedWriteSubpaths(set.root, set.paths);
+          if (resolved === null) {
+            return Promise.resolve(
+              err(
+                new ExecutionError(
+                  "shell_unavailable",
+                  "Blocked shell execution: protected-paths contains a glob pattern that cannot be enforced by the OS shell sandbox.",
+                ),
+              ),
+            );
+          }
+          protectedWritePaths.push(...resolved);
+        }
+        wrappedCommand = buildSandboxedCommand(command, {
+          protectedDirs: [protectedRoot],
+          protectedWritePaths,
+        });
       } catch (error) {
         if (error instanceof SandboxUnavailableError) {
           return Promise.resolve(err(new ExecutionError("shell_unavailable", error.message, error)));
@@ -159,19 +214,26 @@ function createIsolatedEnv(inner: NodeExecutionEnv, protectedDir: string, extraE
     readTextLines: (p, opts, ctx) => (isProtected(p) ? denied(p) : inner.readTextLines(p, opts, ctx)),
     readBinaryFile: (p, ctx) => (isProtected(p) ? denied(p) : inner.readBinaryFile(p, ctx)),
     openBinaryReader: (p, opts, ctx) => (isProtected(p) ? denied(p) : inner.openBinaryReader(p, opts, ctx)),
-    writeFile: (p, content, ctx) => (isProtected(p) ? denied(p) : inner.writeFile(p, content, ctx)),
-    appendFile: (p, content, ctx) => (isProtected(p) ? denied(p) : inner.appendFile(p, content, ctx)),
-    truncateFile: (p, size, ctx) => (isProtected(p) ? denied(p) : inner.truncateFile(p, size, ctx)),
+    writeFile: (p, content, ctx) => guardWrite(p, () => inner.writeFile(p, content, ctx)),
+    appendFile: (p, content, ctx) => guardWrite(p, () => inner.appendFile(p, content, ctx)),
+    truncateFile: (p, size, ctx) => guardWrite(p, () => inner.truncateFile(p, size, ctx)),
     flushFile: (p, ctx) => (isProtected(p) ? denied(p) : inner.flushFile(p, ctx)),
     flushDir: (p, ctx) => (isProtected(p) ? denied(p) : inner.flushDir(p, ctx)),
-    renameFile: (src, dst, ctx) => (isProtected(src) || isProtected(dst) ? denied(src) : inner.renameFile(src, dst, ctx)),
+    renameFile: (src, dst, ctx) => {
+      if (isProtected(src) || isProtected(dst)) return denied(src);
+      const hitSrc = matchProtectedWrite(src);
+      if (hitSrc !== null) return deniedWrite(src, hitSrc);
+      const hitDst = matchProtectedWrite(dst);
+      if (hitDst !== null) return deniedWrite(dst, hitDst);
+      return inner.renameFile(src, dst, ctx);
+    },
     fileInfo: (p, ctx) => (isProtected(p) ? denied(p) : inner.fileInfo(p, ctx)),
     listDir: (p, ctx) => (isProtected(p) ? denied(p) : inner.listDir(p, ctx)),
     openDirReader: (p, ctx) => (isProtected(p) ? denied(p) : inner.openDirReader(p, ctx)),
     canonicalPath: (p, ctx) => (isProtected(p) ? denied(p) : inner.canonicalPath(p, ctx)),
     exists: (p, ctx) => (isProtected(p) ? denied(p) : inner.exists(p, ctx)),
-    createDir: (p, opts, ctx) => (isProtected(p) ? denied(p) : inner.createDir(p, opts, ctx)),
-    remove: (p, opts, ctx) => (isProtected(p) ? denied(p) : inner.remove(p, opts, ctx)),
+    createDir: (p, opts, ctx) => guardWrite(p, () => inner.createDir(p, opts, ctx)),
+    remove: (p, opts, ctx) => guardWrite(p, () => inner.remove(p, opts, ctx)),
     createTempDir: (prefix, ctx) => inner.createTempDir(prefix, ctx),
     createTempFile: (opts, ctx) => inner.createTempFile(opts, ctx),
     cleanup: (ctx) => inner.cleanup(ctx),
@@ -214,8 +276,12 @@ export class PiDurableThreads implements ThreadsHost, AgentsHost, ProvidersHost 
   readonly #registrations = new Map<string, ToolRegistration>();
   readonly #creating = new Map<string, Promise<string>>();
   readonly #heldThreads = new Map<string, HoldEntry>();
+  readonly #idleListeners = new Set<(threadId: string) => void | Promise<void>>();
+  readonly #pendingIdle = new Set<Promise<void>>();
   readonly #context: Context = BACKGROUND_CONTEXT;
+  #closed = false;
   #threadEnv: ((threadId: string) => Record<string, string> | undefined) | undefined;
+  #threadProtectedPaths: ((threadId: string) => ProtectedPathRuleSet[] | undefined) | undefined;
 
   private constructor(
     readonly harness: Harness,
@@ -235,6 +301,7 @@ export class PiDurableThreads implements ThreadsHost, AgentsHost, ProvidersHost 
     registry.install(defineExtension({ name: FACTORY_EXTENSION, tools: [] }));
     const storage = await openNodeSqliteStorage(options.path);
     let resolveEnv: ((threadId: string) => Record<string, string> | undefined) | undefined = options.threadEnv;
+    let resolveProtected: ((threadId: string) => ProtectedPathRuleSet[] | undefined) | undefined;
     const protectedDir = dirname(options.path);
     const harness = await Harness.open(
       storage,
@@ -243,12 +310,14 @@ export class PiDurableThreads implements ThreadsHost, AgentsHost, ProvidersHost 
         registry,
         ...(options.settings === undefined ? {} : { settings: options.settings }),
         env: ({ conversationId, cwd }) => {
-          const extra = resolveEnv?.(String(conversationId)) ?? {};
+          const id = String(conversationId);
+          const extra = resolveEnv?.(id) ?? {};
+          const rules = resolveProtected?.(id) ?? [];
           const inner = new NodeExecutionEnv({
             cwd: cwd ?? process.cwd(),
             shellEnv: { ...extra, PI_FACTORY_HUMAN_TOKEN: "" },
           });
-          return createIsolatedEnv(inner, protectedDir, extra);
+          return createIsolatedEnv(inner, protectedDir, extra, rules);
         },
         ...(options.now === undefined ? {} : { now: options.now }),
         ...(options.setTimer === undefined ? {} : { setTimer: options.setTimer }),
@@ -258,6 +327,7 @@ export class PiDurableThreads implements ThreadsHost, AgentsHost, ProvidersHost 
     );
     const threads = new PiDurableThreads(harness, registry, options.models, codingTools, options.threadEnv);
     resolveEnv = (threadId) => threads.#threadEnv?.(threadId);
+    resolveProtected = (threadId) => threads.#threadProtectedPaths?.(threadId);
     // Continue any run the last process left unfinished: the threads' turns survive a restart.
     if (options.autoResume ?? true) harness.resume();
     return threads;
@@ -267,12 +337,35 @@ export class PiDurableThreads implements ThreadsHost, AgentsHost, ProvidersHost 
     this.#threadEnv = resolver;
   }
 
+  setThreadProtectedPaths(resolver: (threadId: string) => ProtectedPathRuleSet[] | undefined): void {
+    this.#threadProtectedPaths = resolver;
+  }
+
   #installFactoryExtension(): void {
     const generationHold = hook(GenerationTask, {
       beforeRequest: async (_request, api, ctx) => {
         const entry = this.#heldThreads.get(String(api.conversationId));
         if (entry === undefined) return undefined;
         await Promise.race([entry.gate.promise, waitForAbort(ctx.abortSignal)]);
+        return undefined;
+      },
+      afterRun: (_run, api) => {
+        const threadId = String(api.conversationId);
+        if (!this.#closed && this.#idleListeners.size > 0) {
+          const work = this.waitForThreadIdle(threadId).then(async () => {
+            if (this.#closed) return;
+            for (const listener of [...this.#idleListeners]) {
+              if (this.#closed) return;
+              try {
+                await listener(threadId);
+              } catch {
+                // Ignore listener errors.
+              }
+            }
+          });
+          this.#pendingIdle.add(work);
+          void work.finally(() => this.#pendingIdle.delete(work));
+        }
         return undefined;
       },
     });
@@ -304,6 +397,10 @@ export class PiDurableThreads implements ThreadsHost, AgentsHost, ProvidersHost 
       return;
     }
     this.#heldThreads.set(threadId, { gate: createHoldGate(), reasons: new Set([reason]) });
+  }
+
+  isHeld(threadId: string): boolean {
+    return this.#heldThreads.has(threadId);
   }
 
   unhold(threadId: string, reason = "default"): void {
@@ -417,7 +514,12 @@ export class PiDurableThreads implements ThreadsHost, AgentsHost, ProvidersHost 
     return String(conversation.id);
   }
 
-  async send(threadId: string, text: string, options: { requestId?: string } = {}): Promise<void> {
+  onThreadIdle(listener: (threadId: string) => void | Promise<void>): () => void {
+    this.#idleListeners.add(listener);
+    return () => this.#idleListeners.delete(listener);
+  }
+
+  async send(threadId: string, text: string, options: { requestId?: string; mode?: "queue" | "steer" } = {}): Promise<void> {
     const conversation = await this.#conversation(threadId);
     // Atomically settle already-admitted replays first, then refuse never-admitted messages to a retired thread.
     let admittedNow = false;
@@ -428,7 +530,12 @@ export class PiDurableThreads implements ThreadsHost, AgentsHost, ProvidersHost 
       }
       const retired = await tx.doc(RetiredDoc, conversation.id);
       if (retired.retired) throw new RetiredThreadError(threadId);
-      await conversation.admit(tx, { type: "input", content: text, ...(options.requestId === undefined ? {} : { requestId: options.requestId }) });
+      await conversation.admit(tx, {
+        type: "input",
+        content: text,
+        whenBusy: options.mode === "steer" ? "steer" : "followUp",
+        ...(options.requestId === undefined ? {} : { requestId: options.requestId }),
+      });
       admittedNow = true;
     }, this.#context);
     if (admittedNow && !this.#heldThreads.has(threadId)) this.harness.resume();
@@ -511,21 +618,28 @@ export class PiDurableThreads implements ThreadsHost, AgentsHost, ProvidersHost 
   }
 
   async waitForIdle(): Promise<void> {
-    if (this.#heldThreads.size === 0) return this.harness.waitForIdle(this.#context);
-    // When some conversations are held, wait for all non-held conversations to become idle without blocking on held ones.
     for (;;) {
-      const inspection = await this.harness.inspect(this.#context);
-      const activeUnheld = new Set<ConversationId>();
-      for (const task of inspection.tasks) {
-        if (!this.#heldThreads.has(String(task.record.conversationId))) {
-          activeUnheld.add(task.record.conversationId);
+      if (this.#heldThreads.size === 0) {
+        await this.harness.waitForIdle(this.#context);
+      } else {
+        // When some conversations are held, wait for all non-held conversations to become idle without blocking on held ones.
+        for (;;) {
+          const inspection = await this.harness.inspect(this.#context);
+          const activeUnheld = new Set<ConversationId>();
+          for (const task of inspection.tasks) {
+            if (!this.#heldThreads.has(String(task.record.conversationId))) {
+              activeUnheld.add(task.record.conversationId);
+            }
+          }
+          if (activeUnheld.size === 0) break;
+          for (const conversationId of activeUnheld) {
+            const conv = await this.harness.conversation(conversationId, this.#context);
+            if (conv !== undefined) await conv.waitForIdle(this.#context);
+          }
         }
       }
-      if (activeUnheld.size === 0) return;
-      for (const conversationId of activeUnheld) {
-        const conv = await this.harness.conversation(conversationId, this.#context);
-        if (conv !== undefined) await conv.waitForIdle(this.#context);
-      }
+      if (this.#pendingIdle.size === 0) return;
+      await Promise.allSettled([...this.#pendingIdle]);
     }
   }
 
@@ -539,6 +653,7 @@ export class PiDurableThreads implements ThreadsHost, AgentsHost, ProvidersHost 
   }
 
   async close(): Promise<void> {
+    this.#closed = true;
     for (const entry of this.#heldThreads.values()) entry.gate.release();
     this.#heldThreads.clear();
     await this.harness.close(this.#context);

@@ -1,6 +1,6 @@
 // Local Unix-socket NDJSON protocol for pi-factoryd.
 import { join } from "node:path";
-import type { FactoryEvent } from "../host/types.js";
+import type { FactoryEvent, ProtectedPathRuleSet } from "../host/types.js";
 
 export const PI_FACTORY_HUMAN_TOKEN_ENV = "PI_FACTORY_HUMAN_TOKEN";
 
@@ -32,6 +32,10 @@ export interface DaemonIdentity {
   scopedTaskKeys?: string[];
   /** Project IDs observable via project delegate bindings or project watches. */
   scopedProjectIds?: string[];
+  /** Effective protected path globs for this caller's active task/project. */
+  protectedPaths?: string[];
+  /** Root-anchored protected path rule sets for this caller's active task/project. */
+  protectedPathRules?: ProtectedPathRuleSet[];
 }
 
 export type DaemonRequest =
@@ -39,7 +43,9 @@ export type DaemonRequest =
   | { id: string; method: "status"; token?: string }
   | { id: string; method: "whoami"; token?: string }
   | { id: string; method: "card_owner"; cardId: string; token?: string }
+  | { id: string; method: "protected_paths"; cwd?: string; token?: string }
   | { id: string; method: "subscribe_events"; token?: string }
+  | { id: string; method: "ack_event"; eventId: number; token?: string }
   | { id: string; method: "shutdown"; token?: string }
   | { id: string; method: "op"; name: string; input: Record<string, unknown>; token?: string; claimedThreadId?: string }
   | { id: string; method: "command"; line: string; token?: string; claimedThreadId?: string }

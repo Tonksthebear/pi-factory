@@ -55,9 +55,31 @@ type ResolvedAuth =
   | { actor: null; role: "human" }
   | { actor: { threadId: string; vouched: true }; role: string; token: string };
 
-type EventSubscription =
-  | { kind: "human" }
-  | { kind: "thread"; threadId: string; token: string };
+type InteractiveWatchUpdate = { id: string; endTask: boolean };
+
+/** Maximum outstanding per-socket interactive delivery/skip entries before pausing live pushes to resume from SQLite. */
+const MAX_INTERACTIVE_QUEUE = 128;
+
+type PendingInteractiveEntry = {
+  eventId: number;
+  acked: boolean;
+  updates: InteractiveWatchUpdate[];
+};
+
+type ThreadEventSubscription = {
+  kind: "thread";
+  threadId: string;
+  token: string;
+  unregisterInteractive: () => void;
+  /** Ordered ascending by eventId; cursor commits only the contiguous acked/skipped prefix from index 0. */
+  queue: PendingInteractiveEntry[];
+  /** True when replay has more pages or queue hit MAX_INTERACTIVE_QUEUE; live pushes pause and resume from cursor. */
+  backlogPending: boolean;
+  /** True when a yielded `setImmediate` backlog page pump is already scheduled for this socket. */
+  pumpScheduled: boolean;
+};
+
+type EventSubscription = { kind: "human" } | ThreadEventSubscription;
 
 export class DaemonServer {
   readonly paths: DaemonPaths;
@@ -67,6 +89,8 @@ export class DaemonServer {
   readonly #sockets = new Set<Socket>();
   readonly #eventSubscribers = new Map<Socket, EventSubscription>();
   readonly #recentEvents: FactoryEvent[] = [];
+  readonly #eventQueue: FactoryEvent[] = [];
+  #broadcasting = false;
   readonly #unsubscribeEvents: () => void;
   #closed = false;
 
@@ -83,23 +107,69 @@ export class DaemonServer {
     this.humanToken = humanToken;
     this.#opsByName = new Map(factory.operations.map((op) => [op.name, op]));
     this.#unsubscribeEvents = factory.host.events.subscribe((event) => {
-      this.#recentEvents.push(event);
-      if (this.#recentEvents.length > 50) this.#recentEvents.splice(0, this.#recentEvents.length - 50);
-      for (const [subscriber, sub] of [...this.#eventSubscribers.entries()]) {
-        if (subscriber.destroyed || !subscriber.writable) {
-          this.#eventSubscribers.delete(subscriber);
-          continue;
+      this.#eventQueue.push(event);
+      if (this.#broadcasting) return;
+      this.#broadcasting = true;
+      try {
+        while (this.#eventQueue.length > 0) {
+          const next = this.#eventQueue.shift()!;
+          this.#broadcastOne(next);
         }
-        const decision = this.#eventAccess(sub, event);
-        if (decision === "revoked") {
-          this.#eventSubscribers.delete(subscriber);
-          continue;
-        }
-        if (decision === "allow") {
-          this.#send(subscriber, { type: "event", event });
-        }
+      } finally {
+        this.#broadcasting = false;
       }
     });
+  }
+
+  #broadcastOne(event: FactoryEvent): void {
+    this.#recentEvents.push(event);
+    if (this.#recentEvents.length > 50) this.#recentEvents.splice(0, this.#recentEvents.length - 50);
+    const deferredUnregisters: Array<() => void> = [];
+    for (const [subscriber, sub] of [...this.#eventSubscribers.entries()]) {
+      if (subscriber.destroyed || !subscriber.writable) {
+        const unreg = this.#detachEventSubscriber(subscriber);
+        if (unreg !== undefined) deferredUnregisters.push(unreg);
+        continue;
+      }
+      const decision = this.#eventAccess(sub, event);
+      if (decision.kind === "revoked") {
+        const unreg = this.#detachEventSubscriber(subscriber);
+        if (unreg !== undefined) deferredUnregisters.push(unreg);
+        continue;
+      }
+      if (sub.kind === "thread" && event.id !== undefined && (sub.backlogPending || sub.queue.length >= MAX_INTERACTIVE_QUEUE)) {
+        // Pause live watch pushes while replay pages remain or the outstanding window is full; resume from cursor on ack.
+        sub.backlogPending = true;
+        // Preserve independently routed card notices and non-watch role events across the watch backpressure pause.
+        if (decision.kind === "allow" && (decision.independentCard || decision.interactiveUpdates.length === 0)) {
+          const payload: FactoryEvent =
+            decision.deliverAs === undefined ? event : { ...event, deliverAs: decision.deliverAs };
+          this.#send(subscriber, { type: "event", event: payload });
+        }
+        continue;
+      }
+      if (decision.kind === "allow") {
+        const payload: FactoryEvent =
+          decision.deliverAs === undefined ? event : { ...event, deliverAs: decision.deliverAs };
+        if (sub.kind === "thread" && event.id !== undefined && decision.interactiveUpdates.length > 0) {
+          const sent = this.#send(subscriber, { type: "event", event: payload });
+          if (sent) {
+            sub.queue.push({ eventId: event.id, acked: false, updates: decision.interactiveUpdates });
+          } else {
+            sub.backlogPending = true;
+          }
+        } else {
+          this.#send(subscriber, { type: "event", event: payload });
+        }
+      } else if (sub.kind === "thread" && event.id !== undefined && decision.interactiveUpdates.length > 0) {
+        sub.queue.push({ eventId: event.id, acked: true, updates: decision.interactiveUpdates });
+        this.#commitContiguousPrefix(sub);
+      }
+    }
+    // Run disconnect escalations AFTER this broadcast finishes so any emitted escalation events queue in order.
+    for (const unreg of deferredUnregisters) {
+      unreg();
+    }
   }
 
   static async start(options: DaemonServerOptions): Promise<DaemonServer> {
@@ -199,20 +269,102 @@ export class DaemonServer {
 
     socket.on("close", () => {
       this.#sockets.delete(socket);
-      this.#eventSubscribers.delete(socket);
+      this.#removeEventSubscriber(socket);
     });
     socket.on("error", () => {
       this.#sockets.delete(socket);
-      this.#eventSubscribers.delete(socket);
+      this.#removeEventSubscriber(socket);
     });
   }
 
-  /** Check whether a subscriber is still authorized and scoped to receive `event`. */
-  #eventAccess(sub: EventSubscription, event: FactoryEvent): "allow" | "skip" | "revoked" {
-    if (sub.kind === "human") return "allow";
+  #detachEventSubscriber(socket: Socket): (() => void) | undefined {
+    const existing = this.#eventSubscribers.get(socket);
+    if (existing !== undefined) {
+      this.#eventSubscribers.delete(socket);
+      if (existing.kind === "thread") return existing.unregisterInteractive;
+    }
+    return undefined;
+  }
+
+  #removeEventSubscriber(socket: Socket): void {
+    const unreg = this.#detachEventSubscriber(socket);
+    unreg?.();
+  }
+
+  /** Commit only the contiguous acknowledged/skipped prefix from the front of `sub.queue`. */
+  #commitContiguousPrefix(sub: ThreadEventSubscription): void {
+    while (sub.queue.length > 0 && sub.queue[0]!.acked) {
+      const entry = sub.queue.shift()!;
+      this.factory.engine.advanceInteractiveWatches(sub.threadId, entry.eventId, entry.updates);
+    }
+  }
+
+  /**
+   * Process AT MOST ONE bounded replay page (up to MAX_INTERACTIVE_QUEUE rows) from the persisted `interactive_cursor`
+   * so filtered backlogs never block the daemon event loop. When `socket` is provided, deliveries are pushed as live
+   * frames; otherwise they are returned for `subscribe_events`.
+   */
+  #pumpInteractiveBacklog(sub: ThreadEventSubscription, socket?: Socket): FactoryEvent[] {
+    const collected: FactoryEvent[] = [];
+    if (sub.queue.length > 0) return collected;
+    const page = this.factory.engine.pendingInteractiveEvents(sub.threadId, { limit: MAX_INTERACTIVE_QUEUE });
+    if (page.items.length === 0) {
+      sub.backlogPending = false;
+      return collected;
+    }
+    let writeFailed = false;
+    for (const item of page.items) {
+      if (item.event !== undefined) {
+        if (socket !== undefined) {
+          if (!this.#send(socket, { type: "event", event: item.event })) {
+            writeFailed = true;
+            break;
+          }
+        } else {
+          collected.push(item.event);
+        }
+        sub.queue.push({ eventId: item.eventId, acked: false, updates: item.interactiveUpdates });
+      } else {
+        sub.queue.push({ eventId: item.eventId, acked: true, updates: item.interactiveUpdates });
+      }
+    }
+    this.#commitContiguousPrefix(sub);
+    sub.backlogPending = writeFailed ? true : page.hasMore;
+    return collected;
+  }
+
+  /** Yield via `setImmediate` before pumping the next bounded replay page so other daemon requests stay responsive. */
+  #scheduleBacklogPump(socket: Socket, sub: ThreadEventSubscription): void {
+    if (sub.pumpScheduled || !sub.backlogPending || sub.queue.length > 0) return;
+    sub.pumpScheduled = true;
+    setImmediate(() => {
+      sub.pumpScheduled = false;
+      if (this.#closed || socket.destroyed || !socket.writable) return;
+      if (this.#eventSubscribers.get(socket) !== sub) return;
+      if (!sub.backlogPending || sub.queue.length > 0) return;
+      this.#pumpInteractiveBacklog(sub, socket);
+      if (sub.backlogPending && sub.queue.length === 0) {
+        this.#scheduleBacklogPump(socket, sub);
+      }
+    });
+  }
+
+  /** Check whether a subscriber is still authorized and scoped to receive `event` (honoring watch kinds, cursor, mode). */
+  #eventAccess(
+    sub: EventSubscription,
+    event: FactoryEvent,
+  ):
+    | { kind: "allow"; deliverAs?: "steer" | "followUp"; independentCard: boolean; interactiveUpdates: { id: string; endTask: boolean }[] }
+    | { kind: "skip"; interactiveUpdates: { id: string; endTask: boolean }[] }
+    | { kind: "revoked" } {
+    if (sub.kind === "human") return { kind: "allow", independentCard: false, interactiveUpdates: [] };
     const verified = this.factory.engine.verifyToken(sub.token);
-    if (verified === null || verified.threadId !== sub.threadId) return "revoked";
-    return this.factory.engine.canReceiveEvent(sub.threadId, event.taskKey) ? "allow" : "skip";
+    if (verified === null || verified.threadId !== sub.threadId) return { kind: "revoked" };
+    const matched = this.factory.engine.matchEventForThread(sub.threadId, event);
+    if (!matched.allow) return { kind: "skip", interactiveUpdates: matched.interactiveUpdates };
+    return matched.deliverAs === undefined
+      ? { kind: "allow", independentCard: matched.independentCard, interactiveUpdates: matched.interactiveUpdates }
+      : { kind: "allow", deliverAs: matched.deliverAs, independentCard: matched.independentCard, interactiveUpdates: matched.interactiveUpdates };
   }
 
   /** Authenticate every request server-side once. Tokenless connections never receive human authority. */
@@ -272,6 +424,8 @@ export class DaemonServer {
         }
         const owned = this.factory.engine.ownedScope(auth.actor.threadId);
         const eventScope = this.factory.engine.eventScope(auth.actor.threadId);
+        const protectedPathRules = this.factory.engine.protectedPathRulesFor({ threadId: auth.actor.threadId });
+        const protectedPaths = this.factory.engine.protectedPathsFor({ threadId: auth.actor.threadId });
         const identity: DaemonIdentity = {
           kind: "thread",
           role: auth.role,
@@ -280,6 +434,8 @@ export class DaemonServer {
           ownProjectIds: owned.projectIds,
           scopedTaskKeys: eventScope.taskKeys,
           scopedProjectIds: eventScope.projectIds,
+          protectedPaths,
+          protectedPathRules,
         };
         return { id: request.id, ok: true, result: identity };
       }
@@ -287,15 +443,73 @@ export class DaemonServer {
         this.#resolveAuth(request);
         return { id: request.id, ok: true, result: { taskKey: this.factory.engine.cardTaskKey(request.cardId) } };
       }
+      case "protected_paths": {
+        const auth = this.#resolveAuth(request);
+        const ctx = {
+          ...(auth.actor === null ? {} : { threadId: auth.actor.threadId }),
+          ...(request.cwd === undefined ? {} : { cwd: request.cwd }),
+        };
+        const rules = this.factory.engine.protectedPathRulesFor(ctx);
+        const paths = this.factory.engine.protectedPathsFor(ctx);
+        return { id: request.id, ok: true, result: { protectedPaths: paths, protectedPathRules: rules } };
+      }
       case "subscribe_events": {
         const auth = this.#resolveAuth(request);
-        const sub: EventSubscription =
-          auth.actor === null
-            ? { kind: "human" }
-            : { kind: "thread", threadId: auth.actor.threadId, token: auth.token };
-        this.#eventSubscribers.set(socket, sub);
-        const recent = this.#recentEvents.filter((event) => this.#eventAccess(sub, event) === "allow");
-        return { id: request.id, ok: true, result: { subscribed: true, recent } };
+        const prev = this.#eventSubscribers.get(socket);
+        // Replace registration in place without a disconnect transition when repeating subscribe_events for the same thread.
+        let sub: EventSubscription;
+        if (auth.actor === null) {
+          sub = { kind: "human" };
+          this.#eventSubscribers.set(socket, sub);
+          if (prev?.kind === "thread") prev.unregisterInteractive();
+        } else if (prev?.kind === "thread" && prev.threadId === auth.actor.threadId) {
+          sub = {
+            kind: "thread",
+            threadId: auth.actor.threadId,
+            token: auth.token,
+            unregisterInteractive: prev.unregisterInteractive,
+            queue: [],
+            backlogPending: false,
+            pumpScheduled: false,
+          };
+          this.#eventSubscribers.set(socket, sub);
+        } else {
+          sub = {
+            kind: "thread",
+            threadId: auth.actor.threadId,
+            token: auth.token,
+            unregisterInteractive: this.factory.engine.registerInteractiveSubscriber(auth.actor.threadId),
+            queue: [],
+            backlogPending: false,
+            pumpScheduled: false,
+          };
+          this.#eventSubscribers.set(socket, sub);
+          if (prev?.kind === "thread") prev.unregisterInteractive();
+        }
+        const recent = this.#recentEvents.filter((event) => this.#eventAccess(sub, event).kind === "allow");
+        const replay = sub.kind === "thread" ? this.#pumpInteractiveBacklog(sub) : [];
+        if (sub.kind === "thread" && sub.backlogPending && sub.queue.length === 0) {
+          this.#scheduleBacklogPump(socket, sub);
+        }
+        return { id: request.id, ok: true, result: { subscribed: true, recent, replay } };
+      }
+      case "ack_event": {
+        const auth = this.#resolveAuth(request);
+        const sub = this.#eventSubscribers.get(socket);
+        if (sub?.kind === "thread" && auth.actor !== null && sub.threadId === auth.actor.threadId) {
+          const entry = sub.queue.find((item) => item.eventId === request.eventId);
+          if (entry !== undefined) {
+            entry.acked = true;
+            this.#commitContiguousPrefix(sub);
+          }
+          if (sub.backlogPending && sub.queue.length === 0) {
+            this.#pumpInteractiveBacklog(sub, socket);
+            if (sub.backlogPending && sub.queue.length === 0) {
+              this.#scheduleBacklogPump(socket, sub);
+            }
+          }
+        }
+        return { id: request.id, ok: true, result: { acked: true } };
       }
       case "shutdown": {
         const { actor } = this.#resolveAuth(request);
@@ -341,17 +555,19 @@ export class DaemonServer {
     }
   }
 
-  #send(socket: Socket, frame: DaemonServerFrame): void {
+  #send(socket: Socket, frame: DaemonServerFrame): boolean {
     if (!socket.destroyed && socket.writable) {
       socket.write(encodeFrame(frame));
+      return true;
     }
+    return false;
   }
 
   async close(): Promise<void> {
     if (this.#closed) return;
     this.#closed = true;
     this.#unsubscribeEvents();
-    this.#eventSubscribers.clear();
+    for (const socket of [...this.#eventSubscribers.keys()]) this.#removeEventSubscriber(socket);
     try {
       for (const socket of this.#sockets) {
         socket.destroy();

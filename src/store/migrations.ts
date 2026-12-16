@@ -2,7 +2,7 @@
 // each applied statement's text and refuses a database whose record differs, so an edit fails loudly. Tests anchor
 // statements by their fixed forward index (MIGRATIONS[n]), never by an offset from the end.
 
-export const TASK_PHASES = ["queued", "building", "gating", "merging", "done", "cancelled"] as const;
+export const TASK_PHASES = ["drafting", "shaping", "queued", "building", "gating", "merging", "done", "cancelled"] as const;
 export type TaskPhase = (typeof TASK_PHASES)[number];
 
 export const MIGRATIONS: readonly string[] = [
@@ -331,4 +331,192 @@ export const MIGRATIONS: readonly string[] = [
   `CREATE INDEX tasks_parent ON tasks(parent_key)`,
   // 52: whether a building task is waiting for scheduler slot admission before starting its next stage worker.
   `ALTER TABLE tasks ADD COLUMN slot_waiting INTEGER NOT NULL DEFAULT 0`,
+  // 53: rebuild thread_watches to support pipeline scope, event kind filters, delivery mode, lifetime, and cursor.
+  `CREATE TABLE thread_watches_v2 (
+    id TEXT PRIMARY KEY,
+    thread_id TEXT NOT NULL,
+    project_id TEXT REFERENCES projects(id),
+    scope_kind TEXT NOT NULL CHECK (scope_kind IN ('task', 'project', 'pipeline', 'personal', 'github')),
+    scope TEXT NOT NULL,
+    role TEXT,
+    kinds_json TEXT NOT NULL DEFAULT '[]',
+    mode TEXT NOT NULL DEFAULT 'queue' CHECK (mode IN ('queue', 'steer')),
+    until TEXT NOT NULL DEFAULT 'never' CHECK (until IN ('task-end', 'never')),
+    cursor INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL
+  )`,
+  // 54: migrate existing thread_watches rows into thread_watches_v2.
+  `INSERT INTO thread_watches_v2 (id, thread_id, project_id, scope_kind, scope, role, created_at)
+   SELECT id, thread_id, project_id, scope_kind, scope, role, created_at FROM thread_watches`,
+  // 55: replace legacy thread_watches table.
+  `DROP TABLE thread_watches`,
+  // 56: rename upgraded thread_watches_v2 table into place.
+  `ALTER TABLE thread_watches_v2 RENAME TO thread_watches`,
+  // 57: recreate thread_watches index on thread_id.
+  `CREATE INDEX thread_watches_thread ON thread_watches(thread_id)`,
+  // 58: standing project slice match rules: scope globs as JSON array.
+  `ALTER TABLE slices ADD COLUMN scope_json TEXT NOT NULL DEFAULT '[]'`,
+  // 59: standing project slice match rules: labels as JSON array.
+  `ALTER TABLE slices ADD COLUMN labels_json TEXT NOT NULL DEFAULT '[]'`,
+  // 60: optional standing slice matched when a task is created.
+  `ALTER TABLE tasks ADD COLUMN slice_id INTEGER REFERENCES slices(id)`,
+  // 61: current holder role in the card escalation chain.
+  `ALTER TABLE cards ADD COLUMN holder_kind TEXT NOT NULL DEFAULT 'human' CHECK (holder_kind IN ('orchestrator', 'lead', 'slice', 'delegate', 'human'))`,
+  // 62: current agent holder thread id for an open card (null when held by human).
+  `ALTER TABLE cards ADD COLUMN holder_thread_id TEXT`,
+  // 63: concise reason from the latest handUp escalation.
+  `ALTER TABLE cards ADD COLUMN hand_up_reason TEXT`,
+  // 64: whether an open card represents a stopped builder (supports askPerson instead of handUp).
+  `ALTER TABLE cards ADD COLUMN stop_card INTEGER NOT NULL DEFAULT 0`,
+  // 65: escalation hop history as JSON array.
+  `ALTER TABLE cards ADD COLUMN escalation_json TEXT NOT NULL DEFAULT '[]'`,
+  // 66: whether an open card is restricted to the human only (e.g., askPerson cards).
+  `ALTER TABLE cards ADD COLUMN person_only INTEGER NOT NULL DEFAULT 0`,
+  // 67: durable outbox for direct thread-to-thread tell deliveries persisted atomically with audit events.
+  `CREATE TABLE thread_deliveries (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    request_id TEXT NOT NULL UNIQUE,
+    from_actor TEXT NOT NULL,
+    to_thread_id TEXT NOT NULL,
+    task_key TEXT REFERENCES tasks(key),
+    body TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'done', 'failed')),
+    attempts INTEGER NOT NULL DEFAULT 0,
+    error TEXT,
+    created_at INTEGER NOT NULL,
+    done_at INTEGER
+  )`,
+  // 68: index pending thread_deliveries in delivery order.
+  `CREATE INDEX thread_deliveries_pending ON thread_deliveries(status, id)`,
+  // 69: separate interactive socket watch cursor so socket observation never consumes durable inbox delivery state.
+  `ALTER TABLE thread_watches ADD COLUMN interactive_cursor INTEGER NOT NULL DEFAULT 0`,
+  // 70: associate card prompt message effects with their specific card id for exact idle/failure escalation.
+  `ALTER TABLE effects ADD COLUMN card_id TEXT REFERENCES cards(id)`,
+  // 71: rebuild tasks table atomically to allow drafting/shaping phases and add dependencies, priority, pause, and ticket shaping fields.
+  `CREATE TABLE tasks_v2 (
+    key TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(id),
+    seq INTEGER NOT NULL,
+    title TEXT NOT NULL,
+    brief TEXT NOT NULL,
+    proofs_json TEXT NOT NULL,
+    pipeline_json TEXT NOT NULL,
+    phase TEXT NOT NULL CHECK (phase IN ('drafting', 'shaping', 'queued', 'building', 'gating', 'merging', 'done', 'cancelled')),
+    stage_index INTEGER NOT NULL DEFAULT 0,
+    round INTEGER NOT NULL DEFAULT 0,
+    worker_thread_id TEXT,
+    branch TEXT,
+    checkout_path TEXT,
+    base_branch TEXT,
+    base_commit TEXT,
+    submitted_commit TEXT,
+    summary TEXT,
+    evidence_json TEXT,
+    merged_commit TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    orchestrator_thread_id TEXT,
+    lead_thread_id TEXT,
+    lead_gen INTEGER NOT NULL DEFAULT 0,
+    scope_json TEXT NOT NULL DEFAULT '[]',
+    exclusive INTEGER NOT NULL DEFAULT 0,
+    protected_paths_json TEXT NOT NULL DEFAULT '[]',
+    pipeline_id TEXT,
+    parent_key TEXT REFERENCES tasks_v2(key),
+    slot_waiting INTEGER NOT NULL DEFAULT 0,
+    slice_id INTEGER REFERENCES slices(id),
+    depends_on_json TEXT NOT NULL DEFAULT '[]',
+    priority INTEGER NOT NULL DEFAULT 0,
+    paused INTEGER NOT NULL DEFAULT 0,
+    request TEXT,
+    unblocks_json TEXT NOT NULL DEFAULT '[]',
+    regresses_json TEXT NOT NULL DEFAULT '[]',
+    shaping_review INTEGER NOT NULL DEFAULT 0,
+    shaped_kind TEXT CHECK (shaped_kind IS NULL OR shaped_kind IN ('single', 'goal')),
+    proposal_json TEXT,
+    target_pipeline_id TEXT,
+    UNIQUE (project_id, seq)
+  );
+  INSERT INTO tasks_v2 (
+    key, project_id, seq, title, brief, proofs_json, pipeline_json, phase, stage_index, round,
+    worker_thread_id, branch, checkout_path, base_branch, base_commit, submitted_commit, summary,
+    evidence_json, merged_commit, created_at, updated_at, orchestrator_thread_id, lead_thread_id,
+    lead_gen, scope_json, exclusive, protected_paths_json, pipeline_id, parent_key, slot_waiting, slice_id
+  )
+  SELECT
+    key, project_id, seq, title, brief, proofs_json, pipeline_json, phase, stage_index, round,
+    worker_thread_id, branch, checkout_path, base_branch, base_commit, submitted_commit, summary,
+    evidence_json, merged_commit, created_at, updated_at, orchestrator_thread_id, lead_thread_id,
+    lead_gen, scope_json, exclusive, protected_paths_json, pipeline_id, parent_key, slot_waiting, slice_id
+  FROM tasks;
+  DROP TABLE tasks;
+  ALTER TABLE tasks_v2 RENAME TO tasks;
+  CREATE INDEX tasks_parent ON tasks(parent_key);
+  CREATE TRIGGER tasks_phase_transition BEFORE UPDATE OF phase ON tasks
+  WHEN NEW.phase <> OLD.phase AND NOT (
+    (OLD.phase = 'drafting' AND NEW.phase IN ('queued', 'cancelled')) OR
+    (OLD.phase = 'shaping' AND NEW.phase IN ('gating', 'queued', 'building', 'cancelled')) OR
+    (OLD.phase = 'queued' AND NEW.phase IN ('building', 'cancelled')) OR
+    (OLD.phase = 'building' AND NEW.phase IN ('gating', 'cancelled')) OR
+    (OLD.phase = 'gating' AND NEW.phase IN ('shaping', 'queued', 'building', 'merging', 'done', 'cancelled')) OR
+    (OLD.phase = 'merging' AND NEW.phase IN ('done', 'building'))
+  )
+  BEGIN
+    SELECT RAISE(ABORT, 'factory: illegal task phase transition');
+  END`,
+  // 72: rebuild task_threads to allow orchestrator thread links alongside worker and reviewer.
+  `CREATE TABLE task_threads_v2 (
+    thread_id TEXT PRIMARY KEY,
+    task_key TEXT NOT NULL REFERENCES tasks(key),
+    kind TEXT NOT NULL CHECK (kind IN ('worker', 'reviewer', 'orchestrator')),
+    stage_index INTEGER NOT NULL,
+    retired INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL
+  );
+  INSERT INTO task_threads_v2 (thread_id, task_key, kind, stage_index, retired, created_at)
+  SELECT thread_id, task_key, kind, stage_index, retired, created_at FROM task_threads;
+  DROP TABLE task_threads;
+  ALTER TABLE task_threads_v2 RENAME TO task_threads`,
+  // 73: rebuild effects to support durable start_orchestrator outbox effects.
+  `CREATE TABLE effects_v2 (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_key TEXT NOT NULL REFERENCES tasks(key),
+    kind TEXT NOT NULL CHECK (kind IN ('message', 'start_worker', 'start_orchestrator', 'stop_thread', 'cleanup')),
+    thread_id TEXT,
+    stage_index INTEGER,
+    body TEXT,
+    status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'done', 'failed')),
+    error TEXT,
+    created_at INTEGER NOT NULL,
+    done_at INTEGER,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    role TEXT,
+    card_id TEXT REFERENCES cards(id)
+  );
+  INSERT INTO effects_v2 (id, task_key, kind, thread_id, stage_index, body, status, error, created_at, done_at, attempts, role, card_id)
+  SELECT id, task_key, kind, thread_id, stage_index, body, status, error, created_at, done_at, attempts, role, card_id FROM effects;
+  DROP TABLE effects;
+  ALTER TABLE effects_v2 RENAME TO effects;
+  CREATE INDEX effects_pending ON effects(status, id)`,
+  // 74: audit history of task brief/criteria amendments.
+  `CREATE TABLE task_amendments (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_key TEXT NOT NULL REFERENCES tasks(key),
+    old_brief TEXT NOT NULL,
+    old_proofs_json TEXT NOT NULL,
+    new_brief TEXT NOT NULL,
+    new_proofs_json TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+  )`,
+  // 75: named rework links recording which prior tasks a ticket or task regresses.
+  `CREATE TABLE task_rework_links (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_key TEXT NOT NULL REFERENCES tasks(key),
+    regresses_key TEXT NOT NULL REFERENCES tasks(key),
+    created_at INTEGER NOT NULL,
+    UNIQUE (task_key, regresses_key)
+  )`,
+  // 76: snapshot of the submitting orchestrator's model on shaping review gate runs.
+  `ALTER TABLE gate_runs ADD COLUMN submitter_model_json TEXT`,
 ];

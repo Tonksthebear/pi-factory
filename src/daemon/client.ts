@@ -222,12 +222,48 @@ export class DaemonClient {
     return typeof payload?.taskKey === "string" ? payload.taskKey : undefined;
   }
 
+  async protectedPaths(cwd?: string): Promise<string[]> {
+    const res = await this.#request({
+      method: "protected_paths",
+      ...(cwd === undefined ? {} : { cwd }),
+      ...(this.#token === undefined ? {} : { token: this.#token }),
+    });
+    const payload = res.result as { protectedPaths?: unknown } | undefined;
+    return Array.isArray(payload?.protectedPaths)
+      ? payload.protectedPaths.filter((item): item is string => typeof item === "string")
+      : [];
+  }
+
+  async protectedPathRules(cwd?: string): Promise<{ root: string; paths: string[] }[]> {
+    const res = await this.#request({
+      method: "protected_paths",
+      ...(cwd === undefined ? {} : { cwd }),
+      ...(this.#token === undefined ? {} : { token: this.#token }),
+    });
+    const payload = res.result as { protectedPathRules?: unknown; protectedPaths?: unknown } | undefined;
+    if (Array.isArray(payload?.protectedPathRules)) {
+      return payload.protectedPathRules.filter(
+        (entry): entry is { root: string; paths: string[] } =>
+          typeof entry === "object" &&
+          entry !== null &&
+          typeof (entry as { root?: unknown }).root === "string" &&
+          Array.isArray((entry as { paths?: unknown }).paths),
+      );
+    }
+    if (Array.isArray(payload?.protectedPaths) && cwd !== undefined) {
+      const paths = payload.protectedPaths.filter((item): item is string => typeof item === "string");
+      return paths.length === 0 ? [] : [{ root: cwd, paths }];
+    }
+    return [];
+  }
+
   async subscribeEvents(
     listener: (event: FactoryEvent) => void,
     timeoutMs = this.#handshakeTimeoutMs,
-  ): Promise<{ recent: FactoryEvent[]; unsubscribe: () => void }> {
+  ): Promise<{ recent: FactoryEvent[]; replay: FactoryEvent[]; unsubscribe: () => void }> {
     this.#eventListeners.add(listener);
     let recent: FactoryEvent[] = [];
+    let replay: FactoryEvent[] = [];
     if (!this.#eventsSubscribed) {
       this.#eventsSubscribed = true;
       try {
@@ -238,8 +274,9 @@ export class DaemonClient {
           },
           timeoutMs,
         );
-        const payload = res.result as { recent?: FactoryEvent[] } | undefined;
+        const payload = res.result as { recent?: FactoryEvent[]; replay?: FactoryEvent[] } | undefined;
         recent = Array.isArray(payload?.recent) ? payload.recent : [];
+        replay = Array.isArray(payload?.replay) ? payload.replay : [];
       } catch (error) {
         this.#eventsSubscribed = false;
         this.#eventListeners.delete(listener);
@@ -248,10 +285,19 @@ export class DaemonClient {
     }
     return {
       recent,
+      replay,
       unsubscribe: () => {
         this.#eventListeners.delete(listener);
       },
     };
+  }
+
+  async ackEvent(eventId: number): Promise<void> {
+    await this.#request({
+      method: "ack_event",
+      eventId,
+      ...(this.#token === undefined ? {} : { token: this.#token }),
+    });
   }
 
   async callOperation<T = unknown>(name: string, input: Record<string, unknown> = {}): Promise<{ result: T; text: string }> {

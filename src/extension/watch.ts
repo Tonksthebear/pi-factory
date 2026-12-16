@@ -1,5 +1,6 @@
 // Watch notice delivery (`pi.sendMessage`) and lightweight UI state persistence (`pi.appendEntry`) for Pi sessions.
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { cardHolderLabel } from "../engine/delegation.js";
 import type { FactoryEvent } from "../host/types.js";
 import type { CardRow } from "../store/store.js";
 
@@ -106,8 +107,10 @@ export function formatWatchEventNotice(event: FactoryEvent): string {
 export function formatOpenCardNotice(card: CardRow, parsedOptions?: readonly CardOptionItem[]): string {
   const options = parsedOptions ?? parseCardOptions(card.options_json);
   const optionList = options.map((opt) => `${opt.label} (${opt.id})`).join(", ");
+  const holder = cardHolderLabel(card);
   return [
-    `[Factory ${card.task_key}] Decision needed: ${card.question}`,
+    `[Factory ${card.task_key}] Decision needed (${holder}): ${card.question}`,
+    card.hand_up_reason ? `Escalated: ${card.hand_up_reason}` : "",
     optionList === "" ? "" : `Options: ${optionList}`,
     `Answer with /factory answer ${card.id} or /factory decide ${card.id} <option>.`,
   ]
@@ -173,14 +176,18 @@ export class WatchDeliveryController {
     return this.uiState;
   }
 
-  /** Deliver one Factory event via `pi.sendMessage(...)`, deduplicated by (taskKey, kind, at, body). */
+  /** Whether `eventId` was already successfully delivered to Pi in this session. */
+  wasEventDelivered(eventId: number): boolean {
+    return this.#seenEventKeys.has(`id:${eventId}`);
+  }
+
+  /** Deliver one Factory event via `pi.sendMessage(...)`, deduplicated by exact `event.id` (or tuple when id is absent). */
   deliverEvent(event: FactoryEvent): boolean {
     if (this.#disposed) return false;
-    const dedupeKey = `${event.taskKey ?? ""}|${event.kind}|${event.at}|${event.body}`;
-    if (this.#seenEventKeys.has(dedupeKey)) return false;
-    this.#seenEventKeys.add(dedupeKey);
-
     if (typeof this.pi.sendMessage !== "function") return false;
+    const dedupeKey = event.id !== undefined ? `id:${event.id}` : `${event.taskKey ?? ""}|${event.kind}|${event.at}|${event.body}`;
+    if (this.#seenEventKeys.has(dedupeKey)) return false;
+
     const details: WatchNoticeDetails = {
       kind: "event",
       taskKey: event.taskKey,
@@ -196,9 +203,10 @@ export class WatchDeliveryController {
       },
       {
         triggerTurn: this.#triggerTurn,
-        deliverAs: this.#deliverAs,
+        deliverAs: event.deliverAs ?? this.#deliverAs,
       },
     );
+    this.#seenEventKeys.add(dedupeKey);
     return true;
   }
 

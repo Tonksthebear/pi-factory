@@ -1,6 +1,8 @@
-// Pure task scheduler over plain data: enforces per-project concurrency limits, global concurrency limits,
-// shared-path exemptions, overlap-policy ("run" vs "wait"), and exclusive-task reservations.
+// Pure task scheduler over plain data: enforces dependencies, pause state, priority ordering,
+// per-project concurrency limits, global concurrency limits, shared-path exemptions,
+// overlap-policy ("run" vs "wait"), and exclusive-task reservations.
 import { posix } from "node:path";
+import type { TaskPhase } from "../store/migrations.js";
 import type { OverlapPolicy } from "../store/store.js";
 
 /** Sentinel for a task that uses the repository's default branch. */
@@ -10,6 +12,10 @@ export interface SchedulableTask {
   key: string;
   projectId: string;
   seq: number;
+  priority?: number;
+  dependsOn?: readonly string[];
+  parentKey?: string | null;
+  paused?: boolean;
   scope: readonly string[];
   base: string;
   exclusive: boolean;
@@ -82,25 +88,40 @@ export function tasksMeet(a: SchedulableTask, b: SchedulableTask, shared: readon
 export interface ScheduleInput {
   queued: readonly SchedulableTask[];
   inFlight: readonly SchedulableTask[];
+  /** Current phase of known tasks, used to check `dependsOn` readiness. */
+  taskPhases?: ReadonlyMap<string, TaskPhase>;
   globalLimit: number;
   projectLimit: (projectId: string) => number | null;
   sharedPaths: (projectId: string) => readonly string[];
   overlapPolicy: (projectId: string) => OverlapPolicy;
 }
 
+const byPick = (a: SchedulableTask, b: SchedulableTask): number => (b.priority ?? 0) - (a.priority ?? 0) || a.seq - b.seq;
+
 /**
- * Pick queued tasks that may start now, in creation order.
- * Each picked task counts against the global limit, its project's limit, and overlap checks for later tasks.
+ * Pick queued tasks that may start now, highest priority first, then creation order (`seq`).
+ * Respects `paused`, `dependsOn` (every dependency must be `done`), global limit, project limit,
+ * `overlapPolicy` + `sharedPaths`, and `exclusive` reservations.
  */
 export function pickReadyTasks(input: ScheduleInput): SchedulableTask[] {
   const picked: SchedulableTask[] = [];
   const totalInFlight = () => input.inFlight.length + picked.length;
   const projectInFlight = (projectId: string) =>
     input.inFlight.filter((task) => task.projectId === projectId).length + picked.filter((task) => task.projectId === projectId).length;
+  const depsDone = (task: SchedulableTask): boolean => {
+    const deps = task.dependsOn ?? [];
+    if (deps.length === 0) return true;
+    const phases = input.taskPhases;
+    if (phases === undefined) return false;
+    return deps.every((depKey) => phases.get(depKey) === "done");
+  };
 
-  for (let i = 0; i < input.queued.length; i += 1) {
+  const ordered = [...input.queued].filter((task) => task.paused !== true).sort(byPick);
+
+  for (let i = 0; i < ordered.length; i += 1) {
     if (totalInFlight() >= input.globalLimit) break;
-    const task = input.queued[i]!;
+    const task = ordered[i]!;
+    if (!depsDone(task)) continue;
     const maxForProject = input.projectLimit(task.projectId);
     if (maxForProject !== null && projectInFlight(task.projectId) >= maxForProject) continue;
 
@@ -111,15 +132,16 @@ export function pickReadyTasks(input: ScheduleInput): SchedulableTask[] {
       holding.find((other) => other.projectId === one.projectId && other.key !== one.key && sameBase(other.base, one.base) && tasksMeet(other, one, shared, policy));
     if (directMeet(task) !== undefined) continue;
 
-    // Under "run", an earlier queued exclusive task waiting only for overlapping work reserves its files so later
-    // tasks cannot starve it.
+    // Under "run", an earlier queued exclusive task (by priority, then seq) whose dependencies are done
+    // and which waits only for overlapping work reserves its files so later tasks cannot starve it.
     if (policy === "run") {
-      const reservedByEarlier = input.queued.slice(0, i).some(
+      const reservedByEarlier = ordered.slice(0, i).some(
         (earlier) =>
           earlier.exclusive &&
           earlier.projectId === task.projectId &&
           sameBase(earlier.base, task.base) &&
           !picked.some((pick) => pick.key === earlier.key) &&
+          depsDone(earlier) &&
           directMeet(earlier) !== undefined &&
           tasksMeet(earlier, task, shared, policy),
       );
@@ -129,4 +151,40 @@ export function pickReadyTasks(input: ScheduleInput): SchedulableTask[] {
     picked.push(task);
   }
   return picked;
+}
+
+/**
+ * Detect a dependency cycle through any key in `from` (a new or edited task).
+ * Open goals implicitly wait on their open child tasks, so a child depending on its open ancestor goal is a cycle.
+ * Returns the cycle path `[start, ..., start]`, or null if acyclic.
+ */
+export function dependencyCycle(
+  tasks: readonly { key: string; dependsOn: readonly string[]; parentKey?: string | null; phase?: TaskPhase }[],
+  from: readonly string[],
+): string[] | null {
+  const open = (task: { phase?: TaskPhase }) => task.phase === undefined || (task.phase !== "done" && task.phase !== "cancelled");
+  const byKey = new Map(tasks.map((task) => [task.key, task]));
+  const deps = new Map<string, string[]>(tasks.map((task) => [task.key, [...task.dependsOn]]));
+  for (const task of tasks) {
+    const parent = task.parentKey == null ? undefined : byKey.get(task.parentKey);
+    if (parent === undefined || !open(parent) || !open(task)) continue;
+    deps.get(parent.key)!.push(task.key);
+  }
+  for (const start of from) {
+    const seen = new Set<string>();
+    const path = [start];
+    const visit = (key: string): boolean => {
+      for (const next of deps.get(key) ?? []) {
+        if (next === start) return true;
+        if (seen.has(next) || !deps.has(next)) continue;
+        seen.add(next);
+        path.push(next);
+        if (visit(next)) return true;
+        path.pop();
+      }
+      return false;
+    };
+    if (visit(start)) return [...path, start];
+  }
+  return null;
 }

@@ -99,8 +99,10 @@ describe("the isolation boundary", () => {
         if (!spec.startsWith("@earendil-works/")) continue;
         const durable = spec.startsWith("@earendil-works/pi-durable") || spec.startsWith("@earendil-works/pi-ai") || spec.startsWith("@earendil-works/chord");
         const coding = spec.startsWith("@earendil-works/pi-coding-agent");
+        const tui = spec.startsWith("@earendil-works/pi-tui");
         if (durable && where.startsWith("host/")) continue;
         if (coding && (where.startsWith("host/") || where.startsWith("extension/"))) continue;
+        if (tui && where.startsWith("extension/")) continue;
         offenders.push(`${where} imports ${spec}`);
       }
     }

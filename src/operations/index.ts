@@ -1,24 +1,62 @@
 // Every Factory operation, defined once (src/operations/registry.ts makes the tools and the commands).
 import { z } from "zod";
+import { cardHolderLabel, SLICE_LIMITS, type SliceView } from "../engine/delegation.js";
 import type { TaskDetail } from "../engine/engine.js";
 import { describePipeline } from "../engine/pipeline.js";
+import { proposalSchema } from "../engine/planner.js";
+import { PRIORITY_MAX, PRIORITY_MIN } from "../engine/priority.js";
 import { describeAgent, PERMISSION_MODES, REASONING_LEVELS, roleId } from "../engine/role-agents.js";
 import { formatSwapThreadResult, SWAP_ROLES } from "../engine/role-swap.js";
 import { MAX_BASE_BRANCH, MAX_PROTECTED_PATHS, MAX_SHARED_PATHS } from "../engine/settings.js";
+import { formatWatchLine } from "../engine/watches.js";
 import { FactoryError } from "../errors.js";
+import { TASK_PHASES } from "../store/migrations.js";
 import type { CardRow, TaskRow } from "../store/store.js";
 import { operation, type AnyOperation } from "./registry.js";
 
 const key = z.string().min(1).max(40).describe("The task's key, for example PIF-1.");
 
-const taskLine = (task: TaskRow) => `${task.key} [${task.phase}] ${task.title}${task.worker_thread_id === null ? "" : ` (worker ${task.worker_thread_id})`}`;
-const cardLine = (card: CardRow) => `${card.id} [${card.status}] ${card.task_key}: ${card.question} (${(JSON.parse(card.options_json) as { id: string; label: string }[]).map((option) => `${option.id}=${option.label}`).join(", ")})`;
+const taskLine = (task: TaskRow) => {
+  const flags: string[] = [];
+  if (task.paused === 1) flags.push("paused");
+  if (task.pipeline_id !== null) flags.push(task.pipeline_id);
+  if (task.priority !== 0) flags.push(`priority ${task.priority > 0 ? `+${task.priority}` : task.priority}`);
+  const meta = flags.length === 0 ? "" : ` · ${flags.join(" · ")}`;
+  return `${task.key} [${task.phase}] ${task.title}${meta}${task.worker_thread_id === null ? "" : ` (worker ${task.worker_thread_id})`}`;
+};
+const cardLine = (card: CardRow) => {
+  const holder = card.status === "open" ? ` · holder: ${cardHolderLabel(card)}` : "";
+  const escalated = card.hand_up_reason ? ` · escalated: ${card.hand_up_reason}` : "";
+  const options = (JSON.parse(card.options_json) as { id: string; label: string }[]).map((option) => `${option.id}=${option.label}`).join(", ");
+  return `${card.id} [${card.status}${holder}${escalated}] ${card.task_key}: ${card.question} (${options})`;
+};
+const sliceLine = (slice: SliceView) => {
+  const rules = [
+    ...(slice.scope.length === 0 ? [] : [`scope: ${slice.scope.join(", ")}`]),
+    ...(slice.labels.length === 0 ? [] : [`labels: ${slice.labels.join(", ")}`]),
+  ].join("; ");
+  return `- ${slice.name}: ${slice.leadThreadId === null ? "no lead" : `lead ${slice.leadThreadId}`}${rules === "" ? "" : ` (${rules})`}`;
+};
 
 function detailText(detail: TaskDetail): string {
   const { task } = detail;
-  const lines = [taskLine(task), `Stage ${task.stage_index + 1}/${detail.pipeline.stages.length}: ${detail.stage.label}, round ${task.round}`];
+  const lines = [
+    taskLine(task),
+    `Pipeline: ${task.pipeline_id ?? detail.pipeline.id ?? "inline"}`,
+    `Stage ${task.stage_index + 1}/${detail.pipeline.stages.length}: ${detail.stage.label}, round ${task.round}`,
+  ];
+  if (task.parent_key !== null) lines.push(`Parent goal: ${task.parent_key}`);
+  const deps = JSON.parse(task.depends_on_json) as string[];
+  if (deps.length > 0) lines.push(`Depends on: ${deps.join(", ")}`);
+  if (task.request !== null) lines.push(`Request: ${task.request}`);
+  if (detail.reworkLinks.length > 0) lines.push(`Regresses: ${detail.reworkLinks.map((r) => r.regresses_key).join(", ")}`);
+  if (detail.regressions.length > 0) lines.push(`Rework tickets: ${detail.regressions.map((r) => r.task_key).join(", ")}`);
   if (task.checkout_path !== null) lines.push(`Checkout: ${task.checkout_path} (${task.branch} from ${task.base_branch})`);
   if (task.merged_commit !== null) lines.push(`Merged at ${task.merged_commit}`);
+  if (detail.children.length > 0) {
+    lines.push(`Goal children (${detail.children.length}):`);
+    for (const child of detail.children) lines.push(`  - ${taskLine(child)}`);
+  }
   for (const run of detail.runs) {
     lines.push(`Gate run ${run.id} (round ${run.round}, ${run.commit_sha.slice(0, 12)}): ${run.status}`);
     for (const result of run.results) lines.push(`  ${result.item_id}: ${result.outcome} by ${result.respondent}`);
@@ -44,8 +82,13 @@ export const OPERATIONS: readonly AnyOperation[] = [
       pipeline: z.unknown().optional().describe("An inline pipeline as JSON; the project's default when absent."),
       pipelineId: z.string().trim().min(1).max(100).optional().describe("A built-in or saved pipeline id."),
       parentKey: z.string().trim().min(1).max(40).optional().describe("Optional parent goal task key."),
+      orchestrator: z.string().trim().min(1).max(100).optional().describe("Optional orchestrator/planner thread id for this task."),
       scope: z.array(z.string().trim().min(1).max(500)).max(50).optional().describe("Path globs this task expects to touch."),
+      labels: z.array(z.string().trim().min(1).max(100)).max(20).optional().describe("Optional labels used for standing slice matching."),
       exclusive: z.boolean().optional().describe("Whether this task must run alone against overlapping work."),
+      dependsOn: z.array(key).max(20).optional().describe("Task keys that must finish before this task starts."),
+      priority: z.number().int().min(PRIORITY_MIN).max(PRIORITY_MAX).optional().describe("Scheduling priority (higher starts first)."),
+      start: z.boolean().optional().describe("Set false to create in drafting phase until start-task is called."),
     }),
     positionals: ["project", "title"],
     roles: ["any"],
@@ -61,18 +104,238 @@ export const OPERATIONS: readonly AnyOperation[] = [
           ...(input.pipeline === undefined ? {} : { pipeline: input.pipeline }),
           ...(input.pipelineId === undefined ? {} : { pipelineId: input.pipelineId }),
           ...(input.parentKey === undefined ? {} : { parentKey: input.parentKey }),
+          ...(input.orchestrator === undefined ? {} : { orchestratorThreadId: input.orchestrator }),
           ...(input.scope === undefined ? {} : { scope: input.scope }),
+          ...(input.labels === undefined ? {} : { labels: input.labels }),
           ...(input.exclusive === undefined ? {} : { exclusive: input.exclusive }),
+          ...(input.dependsOn === undefined ? {} : { dependsOn: input.dependsOn }),
+          ...(input.priority === undefined ? {} : { priority: input.priority }),
+          ...(input.start === undefined ? {} : { start: input.start }),
         },
         by,
       ),
     format: (task) => `Created ${task.key}: ${task.title}`,
   }),
   operation({
+    name: "create-ticket",
+    summary: "Create a free-text ticket in shaping phase and spawn its shaping orchestrator.",
+    description: "Create a Factory ticket from a free-text request. The ticket starts in shaping and spawns a shaping orchestrator thread configured via shaping-agents.",
+    input: z.object({
+      project: z.string().min(1).describe("The project id."),
+      request: z.string().trim().min(1).max(20_000).describe("The free-text request to shape."),
+      unblocks: z.array(key).max(20).optional().describe("Optional task keys that this ticket unblocks."),
+      regresses: z.array(key).max(20).optional().describe("Optional task keys that this ticket regresses."),
+      labels: z.array(z.string().trim().min(1).max(100)).max(20).optional().describe("Optional labels for standing slice matching."),
+      review: z.boolean().optional().describe("Set true to require cross-family shaping review before queueing."),
+    }),
+    positionals: ["project", "request"],
+    roles: ["any"],
+    surfaces: { tool: true, command: true },
+    writes: true,
+    execute: (input, by, { engine }) =>
+      engine.createTicket(
+        {
+          projectId: input.project,
+          request: input.request,
+          ...(input.unblocks === undefined ? {} : { unblocks: input.unblocks }),
+          ...(input.regresses === undefined ? {} : { regresses: input.regresses }),
+          ...(input.labels === undefined ? {} : { labels: input.labels }),
+          ...(input.review === undefined ? {} : { review: input.review }),
+        },
+        by,
+      ),
+    format: (task) => `Created ticket ${task.key} [shaping]: ${task.title}`,
+  }),
+  operation({
+    name: "shape-task",
+    summary: "Finalize a shaping ticket into a single structured task.",
+    description: "Shape the active ticket into one structured task with title, brief, acceptance criteria, and optional scope, dependencies, priority, or pipelineId. Triggers shaping review if enabled, else queues the task.",
+    input: z.object({
+      title: z.string().trim().min(1).max(200),
+      brief: z.string().trim().min(1).max(20_000),
+      proofs: z.array(z.string().trim().min(1).max(1000)).min(1).max(20),
+      scope: z.array(z.string().trim().min(1).max(500)).max(50).optional(),
+      exclusive: z.boolean().optional(),
+      dependsOn: z.array(key).max(20).optional(),
+      priority: z.number().int().min(PRIORITY_MIN).max(PRIORITY_MAX).optional(),
+      pipelineId: z.string().trim().min(1).max(100).optional(),
+    }),
+    roles: ["orchestrator"],
+    surfaces: { tool: true, command: { omitted: "Only a shaping ticket's orchestrator thread calls shape-task." } },
+    writes: true,
+    execute: (input, by, { engine }) =>
+      engine.shapeTask(by, {
+        title: input.title,
+        brief: input.brief,
+        proofs: input.proofs,
+        ...(input.scope === undefined ? {} : { scope: input.scope }),
+        ...(input.exclusive === undefined ? {} : { exclusive: input.exclusive }),
+        ...(input.dependsOn === undefined ? {} : { dependsOn: input.dependsOn }),
+        ...(input.priority === undefined ? {} : { priority: input.priority }),
+        ...(input.pipelineId === undefined ? {} : { pipelineId: input.pipelineId }),
+      }),
+    format: (res) => (res.review ? `Submitted ${res.key} for shaping review.` : `Shaped ${res.key} into a queued task (${res.phase}).`),
+  }),
+  operation({
+    name: "propose-tasks",
+    summary: "Decompose a shaping ticket into a multi-task goal with child tasks.",
+    description: "Finalize the active shaping ticket into a multi-task plan-verify goal with ordered child tasks (supporting 1-based proposal indexes or existing task keys in dependsOn). Triggers shaping review if enabled, else creates the goal and child tasks.",
+    input: z.object({
+      title: z.string().trim().min(1).max(200).optional(),
+      brief: z.string().trim().min(1).max(20_000).optional(),
+      proofs: z.array(z.string().trim().min(1).max(1000)).min(1).max(20).optional(),
+      tasks: proposalSchema,
+    }),
+    roles: ["orchestrator"],
+    surfaces: { tool: true, command: { omitted: "Only a shaping ticket's orchestrator thread calls propose-tasks." } },
+    writes: true,
+    execute: (input, by, { engine }) =>
+      engine.proposeTasks(by, {
+        ...(input.title === undefined ? {} : { title: input.title }),
+        ...(input.brief === undefined ? {} : { brief: input.brief }),
+        ...(input.proofs === undefined ? {} : { proofs: input.proofs }),
+        tasks: input.tasks,
+      }),
+    format: (res) =>
+      res.review
+        ? `Submitted goal ${res.key} for shaping review.`
+        : `Shaped ${res.key} into a multi-task goal with ${res.childKeys.length} child tasks: ${res.childKeys.join(", ")}.`,
+  }),
+  operation({
+    name: "start-task",
+    summary: "Start a drafting task so it enters the queue.",
+    description: "Move a drafting Factory task to queued so the scheduler starts it when dependencies, scope, and limits allow.",
+    input: z.object({ key }),
+    positionals: ["key"],
+    roles: ["any"],
+    surfaces: { tool: true, command: true },
+    writes: true,
+    execute: (input, by, { engine }) => engine.startTask(input.key, by),
+    format: (task) => `Started ${task.key} (${task.phase}).`,
+  }),
+  operation({
+    name: "amend",
+    summary: "Update a task's brief or acceptance criteria without resetting unrelated state.",
+    description: "Amend the brief and/or acceptance criteria of a drafting, queued, building, or gating task without resetting its stage or checkout. A thread holding the task cannot amend its own brief.",
+    input: z.object({
+      key,
+      brief: z.string().trim().min(1).max(20_000).optional().describe("Replacement brief."),
+      proof: z.array(z.string().trim().min(1).max(1000)).min(1).max(20).optional().describe("Replacement acceptance criteria."),
+    }),
+    positionals: ["key"],
+    roles: ["any"],
+    surfaces: { tool: true, command: true },
+    writes: true,
+    execute: (input, by, { engine }) =>
+      engine.amend(
+        input.key,
+        {
+          ...(input.brief === undefined ? {} : { brief: input.brief }),
+          ...(input.proof === undefined ? {} : { proofs: input.proof }),
+        },
+        by,
+      ),
+    format: (task) => `Amended ${task.key} (${task.phase}).`,
+  }),
+  operation({
+    name: "pause",
+    summary: "Pause an open task or goal without cancelling it.",
+    description: "Pause an open task or goal so it does not claim scheduler slots and its active worker threads are held until resumed.",
+    input: z.object({ key }),
+    positionals: ["key"],
+    roles: ["any"],
+    surfaces: { tool: true, command: true },
+    writes: true,
+    execute: (input, by, { engine }) => engine.pause(input.key, by),
+    format: (task) => `Paused ${task.key}.`,
+  }),
+  operation({
+    name: "resume",
+    summary: "Resume a paused task or goal.",
+    description: "Clear the paused state on a task or goal, release any held worker threads, and wake the scheduler.",
+    input: z.object({ key }),
+    positionals: ["key"],
+    roles: ["any"],
+    surfaces: { tool: true, command: true },
+    writes: true,
+    execute: (input, by, { engine }) => engine.resume(input.key, by),
+    format: (task) => `Resumed ${task.key} (${task.phase}).`,
+  }),
+  operation({
+    name: "priority",
+    summary: "Set an open task's scheduling priority (higher starts first).",
+    description: `Set an open task's scheduling priority (${PRIORITY_MIN} to ${PRIORITY_MAX}, higher starts first) and reorder the queue immediately.`,
+    input: z.object({
+      key,
+      priority: z.number().int().min(PRIORITY_MIN).max(PRIORITY_MAX).describe("Whole number priority; higher starts first."),
+    }),
+    positionals: ["key", "priority"],
+    roles: ["any"],
+    surfaces: { tool: true, command: true },
+    writes: true,
+    execute: (input, by, { engine }) => engine.setPriority(input.key, input.priority, by),
+    format: (task) => `Set ${task.key} priority to ${task.priority}.`,
+  }),
+  operation({
+    name: "shaping-agents",
+    summary: "Show, set, or clear a project's ticket shaping orchestrator and reviewer agents.",
+    description: "Read or update the orchestrator and plan-reviewer agents used to shape and review free-text tickets for a project.",
+    input: z.object({
+      project: z.string().trim().min(1).max(100).describe("The project id."),
+      role: z.enum(["orchestrator", "reviewer"]).optional().describe("Shaping role: orchestrator or reviewer. Omit to view both."),
+      provider: z.string().trim().min(1).max(60).optional().describe("Provider id (must be given with model)."),
+      model: z.string().trim().min(1).max(80).optional().describe("Model id (must be given with provider)."),
+      reasoning: z.enum(REASONING_LEVELS).optional().describe("Optional reasoning level."),
+      permission: z.enum(PERMISSION_MODES).optional().describe("Optional permission mode."),
+      clear: z.boolean().optional().describe("Clear the override for the given shaping role."),
+    }),
+    positionals: ["project", "role"],
+    roles: ["any"],
+    surfaces: { tool: true, command: true },
+    writes: true,
+    execute: (input, by, { engine }) => {
+      const sets = input.provider !== undefined || input.model !== undefined || input.reasoning !== undefined || input.permission !== undefined;
+      if (input.role === undefined) {
+        if (sets || input.clear === true) throw new FactoryError('Name the shaping role ("orchestrator" or "reviewer") to set or clear.');
+        return { ...engine.shapingAgents(input.project), changed: false };
+      }
+      if (!sets && input.clear !== true) {
+        return { ...engine.shapingAgents(input.project), changed: false };
+      }
+      if (input.clear === true) {
+        if (sets) throw new FactoryError("Give an agent or clear, not both.");
+        return { ...engine.setShapingAgent(input.project, input.role, null, by), changed: true };
+      }
+      if (input.provider === undefined || input.model === undefined) {
+        throw new FactoryError("Give the shaping role's provider and model together.");
+      }
+      return {
+        ...engine.setShapingAgent(
+          input.project,
+          input.role,
+          {
+            providerId: input.provider,
+            model: input.model,
+            ...(input.reasoning === undefined ? {} : { reasoningLevel: input.reasoning }),
+            ...(input.permission === undefined ? {} : { permissionMode: input.permission }),
+          },
+          by,
+        ),
+        changed: true,
+      };
+    },
+    format: ({ projectId, orchestrator, reviewer, changed }) =>
+      [
+        `${projectId}${changed ? " now" : ""} shaping agents:`,
+        `- orchestrator: ${describeAgent(orchestrator)}`,
+        `- reviewer: ${describeAgent(reviewer)}`,
+      ].join("\n"),
+  }),
+  operation({
     name: "list-tasks",
     summary: "List tasks, optionally of one project or phase.",
     description: "List Factory tasks with their phase.",
-    input: z.object({ project: z.string().optional(), phase: z.enum(["queued", "building", "gating", "merging", "done", "cancelled"]).optional() }),
+    input: z.object({ project: z.string().optional(), phase: z.enum(TASK_PHASES).optional() }),
     roles: ["any"],
     surfaces: { tool: true, command: true },
     writes: false,
@@ -113,8 +376,8 @@ export const OPERATIONS: readonly AnyOperation[] = [
       question: z.string().trim().min(1).max(2000),
       options: z.array(z.object({ id: z.string().regex(/^[a-z0-9_-]{1,20}$/), label: z.string().trim().min(1).max(200) })).min(2).max(4),
     }),
-    roles: ["worker"],
-    surfaces: { tool: true, command: { omitted: "A card asks the person on behalf of a worker thread; the person answers cards with decide." } },
+    roles: ["worker", "orchestrator"],
+    surfaces: { tool: true, command: { omitted: "A card asks the person on behalf of a worker or shaping orchestrator thread; the person answers cards with decide." } },
     writes: true,
     execute: (input, by, { engine }) => engine.ask(by, input),
     format: (card) => `Asked (card ${card.id}). End your turn; the answer comes as a message.`,
@@ -143,15 +406,281 @@ export const OPERATIONS: readonly AnyOperation[] = [
   }),
   operation({
     name: "decide",
-    summary: "Answer a card with one of its options.",
-    description: "Answer a decision card with one of its options and an optional note. A thread never answers a card of a task it works on.",
-    input: z.object({ card: z.string().min(1), option: z.string().min(1), note: z.string().max(4000).optional() }),
+    summary: "Answer a card with an option, hand it up to the next holder, or ask the person from a stop card.",
+    description:
+      "Answer an open decision card with an option and optional note, escalate it to the next holder (or human) with handUp and a concise reason, or (for a stopped-builder card) use askPerson with a question and 2 to 4 options for the human. A thread never answers or escalates a card of a task it works on.",
+    input: z.object({
+      card: z.string().min(1),
+      option: z.string().min(1).optional().describe("Option id to choose. Give exactly one of option, handUp, or askPerson."),
+      note: z.string().max(4000).optional(),
+      handUp: z.string().trim().min(1).max(1000).optional().describe("Escalate this card to the next holder or human with a concise reason."),
+      askPerson: z
+        .object({
+          question: z.string().trim().min(1).max(2000),
+          options: z.array(z.object({ id: z.string().regex(/^[a-z0-9_-]{1,20}$/), label: z.string().trim().min(1).max(200) })).min(2).max(4),
+        })
+        .optional()
+        .describe("For a stopped-builder card only: close it and open a human-facing choice card whose answer goes to the builder."),
+    }),
     positionals: ["card", "option"],
     roles: ["any"],
     surfaces: { tool: true, command: true },
     writes: true,
-    execute: (input, by, { engine }) => engine.decide(input.card, { option: input.option, ...(input.note === undefined ? {} : { note: input.note }) }, by),
-    format: (card) => `Answered ${card.id}: ${card.answer}`,
+    execute: (input, by, { engine }) =>
+      engine.decide(
+        input.card,
+        {
+          ...(input.option === undefined ? {} : { option: input.option }),
+          ...(input.note === undefined ? {} : { note: input.note }),
+          ...(input.handUp === undefined ? {} : { handUp: input.handUp }),
+          ...(input.askPerson === undefined ? {} : { askPerson: input.askPerson }),
+        },
+        by,
+      ),
+    format: (card) => {
+      if (card.status === "answered") return `Answered ${card.id}: ${card.answer}`;
+      if (card.holder_kind === "human" && card.hand_up_reason?.startsWith("Escalated by ")) {
+        return `Asked the person (card ${card.id}): ${card.question}`;
+      }
+      return `Handed up ${card.id} to ${cardHolderLabel(card)}${card.hand_up_reason ? `: ${card.hand_up_reason}` : ""}`;
+    },
+  }),
+  operation({
+    name: "steer",
+    summary: "Send guidance to a task's active worker without resetting task or gate state.",
+    description: "Deliver durable guidance to a task's active worker thread via pi.inbox without resetting task phase, stage, or active gate state.",
+    input: z.object({
+      key,
+      text: z.string().trim().min(1).max(8000).describe("Guidance to send to the active worker."),
+    }),
+    positionals: ["key", "text"],
+    roles: ["any"],
+    surfaces: { tool: true, command: true },
+    writes: true,
+    execute: (input, by, { engine }) => engine.steer(input.key, input.text, by),
+    format: (res) => `Steered ${res.key} (worker ${res.threadId}); task remains ${res.phase}.`,
+  }),
+  operation({
+    name: "message",
+    summary: "Send a message to a task or goal's orchestrator thread without resetting task state.",
+    description: "Deliver a durable message to a task or goal's orchestrator thread via pi.inbox without resetting task phase or active gate state.",
+    input: z.object({
+      key,
+      text: z.string().trim().min(1).max(8000).describe("Message to send to the orchestrator thread."),
+    }),
+    positionals: ["key", "text"],
+    roles: ["any"],
+    surfaces: { tool: true, command: true },
+    writes: true,
+    execute: (input, by, { engine }) => engine.message(input.key, input.text, by),
+    format: (res) => `Messaged ${res.key} orchestrator (${res.threadId}); task remains ${res.phase}.`,
+  }),
+  operation({
+    name: "tell",
+    summary: "Send a direct attributed message to another thread in the same Factory daemon.",
+    description: "Deliver a direct thread-to-thread message with sender attribution via pi.inbox and record it in the Factory event log.",
+    input: z.object({
+      thread: z.string().trim().min(1).max(100).describe("Target thread id."),
+      text: z.string().trim().min(1).max(8000).describe("Message body."),
+    }),
+    positionals: ["thread", "text"],
+    roles: ["any"],
+    surfaces: { tool: true, command: true },
+    writes: true,
+    execute: (input, by, { engine }) => engine.tell(input.thread, input.text, by),
+    format: (res) => `Told thread ${res.threadId} (from ${res.from}).`,
+  }),
+  operation({
+    name: "watch",
+    summary: "Subscribe a thread to task, project, or pipeline Factory events.",
+    description: "Persist an event watch subscription by task, project, or pipeline. Matching events are delivered durably to subscribed agent threads via pi.inbox and to active Pi sessions via pi.sendMessage().",
+    input: z.object({
+      task: key.optional().describe("Task key to watch."),
+      project: z.string().trim().min(1).max(100).optional().describe("Project id to watch (or scope a pipeline watch to)."),
+      pipeline: z.string().trim().min(1).max(100).optional().describe("Pipeline id to watch."),
+      kinds: z.array(z.string().trim().min(1).max(60)).max(30).optional().describe("Optional event kinds to filter on; omit for all kinds."),
+      mode: z.enum(["queue", "steer"]).optional().describe("Delivery mode: queue (default) or steer."),
+      until: z.enum(["task-end", "never"]).optional().describe("Lifetime: task-end (default for tasks) or never."),
+      thread: z.string().trim().min(1).max(100).optional().describe("Target thread id (defaults to calling thread for agent tool calls)."),
+    }),
+    positionals: ["task"],
+    roles: ["any"],
+    surfaces: { tool: true, command: true },
+    writes: true,
+    execute: (input, by, { engine }) =>
+      engine.watch(
+        {
+          ...(input.task === undefined ? {} : { task: input.task }),
+          ...(input.project === undefined ? {} : { project: input.project }),
+          ...(input.pipeline === undefined ? {} : { pipeline: input.pipeline }),
+          ...(input.kinds === undefined ? {} : { kinds: input.kinds }),
+          ...(input.mode === undefined ? {} : { mode: input.mode }),
+          ...(input.until === undefined ? {} : { until: input.until }),
+          ...(input.thread === undefined ? {} : { thread: input.thread }),
+        },
+        by,
+      ),
+    format: (w) => `Watching (${w.id}): ${formatWatchLine(w)}. Events after ${w.cursor} will be delivered.`,
+  }),
+  operation({
+    name: "unwatch",
+    summary: "Remove one watch by id, or matching watches for a task or thread.",
+    description: "Remove persisted watch subscriptions by id, task, or thread. A project delegate's role watch ends only when the delegate steps down via delegate.",
+    input: z.object({
+      id: z.string().trim().min(1).max(60).optional().describe("Watch id to remove."),
+      task: key.optional().describe("Remove watches targeting this task."),
+      thread: z.string().trim().min(1).max(100).optional().describe("Remove watches belonging to this thread."),
+    }),
+    positionals: ["id"],
+    roles: ["any"],
+    surfaces: { tool: true, command: true },
+    writes: true,
+    execute: (input, by, { engine }) =>
+      engine.unwatch(
+        {
+          ...(input.id === undefined ? {} : { id: input.id }),
+          ...(input.task === undefined ? {} : { task: input.task }),
+          ...(input.thread === undefined ? {} : { thread: input.thread }),
+        },
+        by,
+      ),
+    format: (ids) => `Stopped watches: ${ids.join(", ")}.`,
+  }),
+  operation({
+    name: "watches",
+    summary: "List persisted event watches, all or for one thread.",
+    description: "List persisted Factory watch subscriptions with their id, scope, filter kinds, mode, lifetime, and subscriber thread.",
+    input: z.object({
+      thread: z.string().trim().min(1).max(100).optional().describe("Filter watches to this thread id."),
+    }),
+    roles: ["any"],
+    surfaces: { tool: true, command: true },
+    writes: false,
+    execute: (input, by, { engine }) => engine.watches(input.thread === undefined ? {} : { thread: input.thread }, by),
+    format: (list) => (list.length === 0 ? "No watches." : list.map(formatWatchLine).join("\n")),
+  }),
+  operation({
+    name: "events",
+    summary: "Read Factory events since a cursor, oldest first.",
+    description: "Read Factory events from the append-only event log since an event id cursor, optionally filtered by task or project. Returns the events and the next cursor.",
+    input: z.object({
+      since: z.number().int().min(0).optional().describe("Event id cursor from a previous call."),
+      task: key.optional().describe("Filter events to this task key."),
+      project: z.string().trim().min(1).max(100).optional().describe("Filter events to this project id."),
+      limit: z.number().int().min(1).max(200).optional().describe("Maximum number of events to return (default 100)."),
+    }),
+    roles: ["any"],
+    surfaces: { tool: true, command: true },
+    writes: false,
+    execute: (input, by, { engine }) =>
+      engine.events(
+        {
+          ...(input.since === undefined ? {} : { since: input.since }),
+          ...(input.task === undefined ? {} : { task: input.task }),
+          ...(input.project === undefined ? {} : { project: input.project }),
+          ...(input.limit === undefined ? {} : { limit: input.limit }),
+        },
+        by,
+      ),
+    format: ({ events, cursor }) =>
+      [
+        ...(events.length === 0
+          ? ["No events."]
+          : events.map((ev) => `${ev.id} ${ev.task_key ?? "-"} [${ev.kind}] (${ev.actor}): ${ev.body.split("\n")[0]!.slice(0, 200)}`)),
+        `cursor: ${cursor}`,
+      ].join("\n"),
+  }),
+  operation({
+    name: "delegate",
+    summary: 'Show, set, or clear a project\'s delegate thread ("none" clears).',
+    description: 'Read or set the project delegate thread that holds escalated cards before the human. Pass "none" to clear the delegate and escalate held cards to the human.',
+    input: z.object({
+      project: z.string().trim().min(1).max(100).describe("The project id."),
+      thread: z.string().trim().min(1).max(100).optional().describe('Delegate thread id, or "none" to clear. Omit to read.'),
+    }),
+    positionals: ["project", "thread"],
+    roles: ["any"],
+    surfaces: { tool: true, command: true },
+    writes: true,
+    execute: (input, by, { engine }) => {
+      if (input.thread === undefined) {
+        return { projectId: input.project, delegate: engine.projectDelegate(input.project), changed: false };
+      }
+      return engine.setProjectDelegate(input.project, input.thread === "none" ? null : input.thread, by);
+    },
+    format: ({ projectId, delegate, changed }) =>
+      delegate === null
+        ? `${projectId}${changed ? " now" : ""} has no project delegate.`
+        : `${projectId}${changed ? " now" : ""} has project delegate ${delegate.thread_id}.`,
+  }),
+  operation({
+    name: "lead",
+    summary: 'Show, set, or clear a task or goal\'s lead thread ("none" clears).',
+    description: 'Read or set a task or goal\'s lead thread. Open cards route to the task lead after the orchestrator and before the slice lead. Pass "none" to clear.',
+    input: z.object({
+      key,
+      thread: z.string().trim().min(1).max(100).optional().describe('Lead thread id, or "none" to clear. Omit to read.'),
+    }),
+    positionals: ["key", "thread"],
+    roles: ["any"],
+    surfaces: { tool: true, command: true },
+    writes: true,
+    execute: (input, by, { engine }) => {
+      if (input.thread === undefined) {
+        return { ...engine.taskLead(input.key), changed: false };
+      }
+      return { ...engine.setTaskLead(input.key, input.thread === "none" ? null : input.thread, by), inheritedFrom: null };
+    },
+    format: ({ key: taskKey, leadThreadId, inheritedFrom, changed }) =>
+      leadThreadId === null
+        ? `${taskKey}${changed ? " now" : ""} has no lead.`
+        : `${taskKey}${changed ? " now" : ""} is led by ${leadThreadId}${inheritedFrom ? ` (inherited from ${inheritedFrom})` : ""}.`,
+  }),
+  operation({
+    name: "slice",
+    summary: "List a project's standing slices, create one, or hand one over to another lead.",
+    description:
+      'Manage standing project slices with their own lead threads and match rules (scope globs and/or labels). Actions: list (default), create, or hand-over (lead "none" clears).',
+    input: z.object({
+      project: z.string().trim().min(1).max(100).describe("The project id."),
+      action: z.enum(["list", "create", "hand-over"]).optional().describe("list (default), create, or hand-over."),
+      name: z.string().trim().min(1).max(SLICE_LIMITS.name).optional().describe("Slice name (for create or hand-over)."),
+      lead: z.string().trim().min(1).max(100).optional().describe('Lead thread id (or "none" for hand-over).'),
+      scope: z.array(z.string().trim().min(1).max(SLICE_LIMITS.glob)).max(SLICE_LIMITS.globs).optional().describe("Path globs matched against task scopes."),
+      labels: z.array(z.string().trim().min(1).max(SLICE_LIMITS.label)).max(SLICE_LIMITS.labels).optional().describe("Labels matched against task labels."),
+    }),
+    positionals: ["project", "action", "name", "lead"],
+    roles: ["any"],
+    surfaces: { tool: true, command: true },
+    writes: true,
+    execute: (input, by, { engine }) => {
+      const action = input.action ?? "list";
+      if (action === "list") return { action, slices: engine.slices(input.project), slice: null as SliceView | null, changed: false };
+      if (input.name === undefined) throw new FactoryError(`Name the slice to ${action === "create" ? "create" : "hand over"}.`);
+      if (input.lead === undefined) throw new FactoryError(action === "create" ? "Name the slice's lead thread." : 'Name the new lead thread, or "none".');
+      if (action === "create") {
+        const created = engine.createSlice(
+          input.project,
+          {
+            name: input.name,
+            leadThreadId: input.lead,
+            ...(input.scope === undefined ? {} : { scope: input.scope }),
+            ...(input.labels === undefined ? {} : { labels: input.labels }),
+          },
+          by,
+        );
+        return { action, slices: engine.slices(input.project), slice: created, changed: true };
+      }
+      const handed = engine.handOverSlice(input.project, input.name, input.lead === "none" ? null : input.lead, by);
+      return { action, slices: engine.slices(input.project), slice: handed.slice, changed: handed.changed };
+    },
+    format: ({ action, slices, slice: one, changed }) => {
+      if (action === "list" || one === null) {
+        return slices.length === 0 ? "No slices." : slices.map(sliceLine).join("\n");
+      }
+      if (action === "create") return `Created slice ${one.name}.\n${sliceLine(one)}`;
+      return `${changed ? "Updated" : "Unchanged"} slice ${one.name}.\n${sliceLine(one)}`;
+    },
   }),
   operation({
     name: "cancel",

@@ -1,6 +1,7 @@
 // Tests for interactive pi-tui views: persistent status footer, ctx.ui.custom() task board overlay
 // (including viewport scrolling and stale-request cancellation), ctx.ui.select() open-card answer modal
 // (including Esc cancellation on optional note), and quick swap-thread model picker.
+import { visibleWidth as piVisibleWidth } from "@earendil-works/pi-tui";
 import { describe, expect, it } from "vitest";
 import type { Engine, TaskDetail } from "../src/engine/engine";
 import {
@@ -30,9 +31,20 @@ function makeTask(overrides: Partial<TaskRow> = {}): TaskRow {
     pipeline_json: JSON.stringify({ stages: [{ id: "build", label: "Build", role: "worker", gate: [] }] }),
     pipeline_id: null,
     parent_key: null,
+    slice_id: null,
     scope_json: "[]",
     exclusive: 0,
     protected_paths_json: "[]",
+    depends_on_json: "[]",
+    priority: 0,
+    paused: 0,
+    request: null,
+    unblocks_json: "[]",
+    regresses_json: "[]",
+    shaping_review: 0,
+    shaped_kind: null,
+    proposal_json: null,
+    target_pipeline_id: null,
     phase: "building",
     slot_waiting: 0,
     stage_index: 0,
@@ -72,17 +84,26 @@ function makeCard(overrides: Partial<CardRow> = {}): CardRow {
     answer: null,
     note: null,
     answered_by: null,
+    holder_kind: "human",
+    holder_thread_id: null,
+    hand_up_reason: null,
+    stop_card: 0,
+    person_only: 0,
+    escalation_json: "[]",
     created_at: 1_700_000_000_000,
     answered_at: null,
     ...overrides,
   };
 }
 
-function makeDetail(task: TaskRow, cards: CardRow[], stageLabel = "Build"): TaskDetail {
+function makeDetail(task: TaskRow, cards: CardRow[], stageLabel = "Build", children: TaskRow[] = []): TaskDetail {
   return {
     task,
     pipeline: { stages: [{ id: "build", label: stageLabel, role: "worker", gate: [] }] } as unknown as TaskDetail["pipeline"],
     stage: { id: "build", label: stageLabel, role: "worker", gate: [] } as unknown as TaskDetail["stage"],
+    children,
+    reworkLinks: [],
+    regressions: [],
     runs: [
       {
         id: 1,
@@ -94,6 +115,7 @@ function makeDetail(task: TaskRow, cards: CardRow[], stageLabel = "Build"): Task
         item_index: 0,
         waiting_thread_id: null,
         waiting_card_id: null,
+        submitter_model_json: null,
         created_at: 1_700_000_000_000,
         ended_at: 1_700_000_001_000,
         results: [],
@@ -527,5 +549,471 @@ describe("ctx.ui.select() open-card answer modal and quick swap-thread picker", 
     expect(appended.some((entry) => entry.customType === FACTORY_UI_STATE_ENTRY_TYPE)).toBe(true);
     expect(statuses.at(-1)).toEqual([FACTORY_STATUS_KEY, "Factory: 1 active"]);
     expect(notices[0]![0]).toBe("info");
+  });
+
+  it("renders shaping tickets, goal trees with child statuses, paused badges, and pipeline names", async () => {
+    const ticket = makeTask({
+      key: "PIF-10",
+      seq: 10,
+      title: "Shape search feature",
+      phase: "shaping",
+      request: "Add full-text search across notes",
+      pipeline_id: "default",
+    });
+    const goal = makeTask({
+      key: "PIF-11",
+      seq: 11,
+      title: "Auth rollout",
+      phase: "building",
+      pipeline_id: "plan-verify",
+      shaped_kind: "goal",
+    });
+    const childDone = makeTask({
+      key: "PIF-12",
+      seq: 12,
+      title: "Add token table",
+      phase: "done",
+      parent_key: "PIF-11",
+      pipeline_id: "local-auto",
+    });
+    const childBuilding = makeTask({
+      key: "PIF-13",
+      seq: 13,
+      title: "Wire auth middleware",
+      phase: "building",
+      paused: 1,
+      parent_key: "PIF-11",
+      pipeline_id: "local-auto",
+      depends_on_json: JSON.stringify(["PIF-12"]),
+    });
+
+    expect(formatStatusFooter([ticket, goal, childDone, childBuilding], [])).toBe("Factory: 1 shaping · 2 active");
+
+    const tasks = [ticket, goal, childDone, childBuilding];
+    const dataSource = makeDataSource({
+      tasks,
+      cards: [],
+      getTask: async (key) => {
+        if (key === "PIF-11") return makeDetail(goal, [], "Execute goal children", [childDone, childBuilding]);
+        return makeDetail(tasks.find((t) => t.key === key)!, []);
+      },
+    });
+
+    let rendered: string[] = [];
+    const ctx = {
+      hasUI: true,
+      ui: {
+        notify: () => {},
+        custom: async (factory: any) => {
+          let result: any;
+          const comp = await factory({ requestRender: () => {} }, {}, {}, (r: any) => (result = r));
+          comp.handleInput("4"); // all filter so done child is visible too
+          comp.handleInput("j"); // select PIF-11 (goal)
+          comp.handleInput("\r"); // open details
+          await Promise.resolve();
+          await Promise.resolve();
+          rendered = comp.render(120);
+          comp.handleInput("q");
+          return result;
+        },
+      },
+    };
+
+    await openTaskBoardOverlay(ctx as any, dataSource, { maxHeight: 30 });
+    const joined = rendered.join("\n");
+    expect(joined).toContain("PIF-10 [shaping] Shape search feature · default");
+    expect(joined).toContain("PIF-11 [building] Auth rollout · plan-verify · goal 1/2 done");
+    expect(joined).toContain("└─ PIF-12 [done] Add token table · local-auto");
+    expect(joined).toContain("└─ PIF-13 [building] Wire auth middleware · paused · local-auto");
+    expect(joined).toContain("pipeline: plan-verify");
+    expect(joined).toContain("Goal children (1/2 done):");
+  });
+
+  it("falls back from empty active filter to all even when initialState.filter is active", async () => {
+    const tasks = [
+      makeTask({ key: "PIF-2", seq: 2, phase: "queued", title: "Queued work", worker_thread_id: null }),
+      makeTask({ key: "PIF-3", seq: 3, phase: "done", title: "Done work", worker_thread_id: null }),
+    ];
+    const dataSource = makeDataSource({ tasks, cards: [] });
+
+    let rendered: string[] = [];
+    const ctx = {
+      hasUI: true,
+      ui: {
+        notify: () => {},
+        custom: async (factory: any) => {
+          let result: any;
+          const comp = await factory({ requestRender: () => {} }, {}, {}, (r: any) => (result = r));
+          rendered = comp.render(80);
+          comp.handleInput("q");
+          return result;
+        },
+      },
+    } as any;
+
+    await openTaskBoardOverlay(ctx, dataSource, {
+      initialState: { filter: "active", selectedTaskKey: null, detailOpen: false },
+      maxHeight: 20,
+    });
+    const joined = rendered.join("\n");
+    expect(joined).toContain("[ALL]");
+    expect(joined).toContain("PIF-2 [queued] Queued work");
+    expect(joined).toContain("PIF-3 [done] Done work");
+    expect(joined).not.toContain("No active tasks.");
+  });
+
+  it("renders full-width rounded box frames via Pi overlayOptions at 80 and 140 cols with theme hierarchy and ANSI-safe widths", async () => {
+    const ansiRegex = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
+    const strip = (s: string) => s.replace(ansiRegex, "");
+    const mockTheme = {
+      fg: (color: string, text: string) => {
+        const codes: Record<string, string> = {
+          accent: "36",
+          borderAccent: "34",
+          borderMuted: "90",
+          success: "32",
+          warning: "33",
+          error: "31",
+          muted: "90",
+          dim: "2",
+          text: "37",
+        };
+        return `\x1b[${codes[color] ?? "37"}m${text}\x1b[39m`;
+      },
+      bold: (text: string) => `\x1b[1m${text}\x1b[22m`,
+    };
+
+    const tasks = [
+      makeTask({ key: "PIF-1", seq: 1, phase: "building", title: "Active task", pipeline_id: "default" }),
+      makeTask({ key: "PIF-2", seq: 2, phase: "done", title: "Completed task", worker_thread_id: null }),
+      makeTask({ key: "PIF-3", seq: 3, phase: "cancelled", title: "Cancelled task", paused: 1, worker_thread_id: null }),
+    ];
+    const dataSource = makeDataSource({
+      tasks,
+      cards: [makeCard({ id: "card-1", task_key: "PIF-1" })],
+    });
+
+    let capturedOptions: any;
+    let lines80: string[] = [];
+    let lines140: string[] = [];
+    const ctx = {
+      hasUI: true,
+      ui: {
+        notify: () => {},
+        custom: async (factory: any, customOptions: any) => {
+          capturedOptions = customOptions;
+          let result: any;
+          const comp = await factory({ requestRender: () => {} }, mockTheme, {}, (r: any) => (result = r));
+          comp.handleInput("4"); // all filter so building, done, and cancelled rows are all rendered
+          lines80 = comp.render(80);
+          lines140 = comp.render(140);
+          comp.handleInput("q");
+          return result;
+        },
+      },
+    } as any;
+
+    await openTaskBoardOverlay(ctx, dataSource, { maxHeight: 24 });
+    expect(capturedOptions?.overlay).toBe(true);
+    expect(capturedOptions?.overlayOptions?.width).toBe("100%");
+
+    for (const [width, rendered] of [
+      [80, lines80],
+      [140, lines140],
+    ] as const) {
+      expect(rendered.length).toBeGreaterThanOrEqual(7);
+      const stripped = rendered.map(strip);
+      expect(stripped[0]!.startsWith("╭─")).toBe(true);
+      expect(stripped[0]!.endsWith("─╮")).toBe(true);
+      expect(stripped.at(-1)!.startsWith("╰")).toBe(true);
+      expect(stripped.at(-1)!.endsWith("╯")).toBe(true);
+      expect(stripped.some((line) => line.startsWith("├") && line.endsWith("┤"))).toBe(true);
+      for (const line of rendered) {
+        expect(piVisibleWidth(line)).toBe(width);
+      }
+      // Verify theme ANSI styling is actually applied for borders, active tab, phase badges, and cards.
+      const rawJoined = rendered.join("\n");
+      expect(rawJoined).toContain("\x1b[34m"); // borderAccent
+      expect(rawJoined).toContain("\x1b[36m"); // accent (title / active tab / active phase)
+      expect(rawJoined).toContain("\x1b[32m"); // success (done phase)
+      expect(rawJoined).toContain("\x1b[31m"); // error (cancelled phase)
+      expect(rawJoined).toContain("\x1b[33m"); // warning (paused / open cards)
+      expect(rawJoined).toContain("\x1b[1m"); // bold
+    }
+  });
+
+  it("keeps every help-bar shortcut visible at 80 columns without truncation (closed and detail-open) and single-line at 140 columns", async () => {
+    const dataSource = makeDataSource();
+    let closed80: string[] = [];
+    let open80: string[] = [];
+    let closed140: string[] = [];
+    let open140: string[] = [];
+
+    const ctx = {
+      hasUI: true,
+      ui: {
+        notify: () => {},
+        custom: async (factory: any) => {
+          let result: any;
+          const comp = await factory({ requestRender: () => {} }, {}, {}, (r: any) => (result = r));
+          closed80 = comp.render(80);
+          closed140 = comp.render(140);
+          comp.handleInput("\r"); // open details
+          await Promise.resolve();
+          await Promise.resolve();
+          open80 = comp.render(80);
+          open140 = comp.render(140);
+          comp.handleInput("q");
+          return result;
+        },
+      },
+    } as any;
+
+    await openTaskBoardOverlay(ctx, dataSource, { maxHeight: 24 });
+
+    // At 80 cols (innerWidth = 76 < 92), help bar wraps onto 2 lines between the last divider and bottom border.
+    const extractHelp = (lines: string[]) => {
+      const lastDivider = lines.findLastIndex((line) => line.startsWith("├"));
+      return lines.slice(lastDivider + 1, -1);
+    };
+
+    const helpClosed80 = extractHelp(closed80);
+    expect(helpClosed80).toHaveLength(2);
+    const helpClosed80Text = helpClosed80.join(" ");
+    expect(helpClosed80Text).not.toContain("…");
+    for (const shortcut of ["j/k: select", "1-4/Tab: filter", "Enter: details", "c: card", "s: swap", "r: refresh", "q/Esc: close"]) {
+      expect(helpClosed80Text).toContain(shortcut);
+    }
+
+    const helpOpen80 = extractHelp(open80);
+    expect(helpOpen80).toHaveLength(2);
+    const helpOpen80Text = helpOpen80.join(" ");
+    expect(helpOpen80Text).not.toContain("…");
+    for (const shortcut of [
+      "j/k: select",
+      "J/K,[/]: scroll",
+      "1-4/Tab: filter",
+      "Enter: details",
+      "c: card",
+      "s: swap",
+      "r: refresh",
+      "q/Esc: close",
+    ]) {
+      expect(helpOpen80Text).toContain(shortcut);
+    }
+
+    // At 140 cols (innerWidth = 136 >= 92), help bar fits on 1 compact line without truncation.
+    const helpClosed140 = extractHelp(closed140);
+    expect(helpClosed140).toHaveLength(1);
+    expect(helpClosed140[0]).not.toContain("…");
+
+    const helpOpen140 = extractHelp(open140);
+    expect(helpOpen140).toHaveLength(1);
+    expect(helpOpen140[0]).not.toContain("…");
+    expect(helpOpen140[0]).toContain("J/K,[/]: scroll");
+  });
+
+  it("preserves paused, pipeline, goal progress, and card badges on 120-char task titles at 80 columns", async () => {
+    const longTitle = "A".repeat(120);
+    const goal = makeTask({
+      key: "PIF-99",
+      seq: 99,
+      phase: "building",
+      title: longTitle,
+      paused: 1,
+      pipeline_id: "plan-verify",
+    });
+    const childDone = makeTask({ key: "PIF-100", seq: 100, phase: "done", title: "Child 1", parent_key: "PIF-99" });
+    const childOpen = makeTask({ key: "PIF-101", seq: 101, phase: "building", title: "Child 2", parent_key: "PIF-99" });
+    const dataSource = makeDataSource({
+      tasks: [goal, childDone, childOpen],
+      cards: [makeCard({ id: "card-99", task_key: "PIF-99" })],
+    });
+
+    let rendered: string[] = [];
+    const ctx = {
+      hasUI: true,
+      ui: {
+        notify: () => {},
+        custom: async (factory: any) => {
+          let result: any;
+          const comp = await factory({ requestRender: () => {} }, {}, {}, (r: any) => (result = r));
+          rendered = comp.render(80);
+          comp.handleInput("q");
+          return result;
+        },
+      },
+    } as any;
+
+    await openTaskBoardOverlay(ctx, dataSource, { maxHeight: 20 });
+
+    const goalLine = rendered.find((line) => line.includes("PIF-99 [building]"));
+    expect(goalLine).toBeDefined();
+    expect(piVisibleWidth(goalLine!)).toBe(80);
+    expect(goalLine).toContain("…");
+    expect(goalLine).toContain("paused");
+    expect(goalLine).toContain("plan-verify");
+    expect(goalLine).toContain("goal 1/2 done");
+    expect(goalLine).toContain("1 card");
+  });
+
+  it("keeps wide CJK titles and 40-char pipeline IDs within 80 terminal columns while preserving full badges and plain-text fallback without ANSI", async () => {
+    const cjkGoal = makeTask({
+      key: "PIF-201",
+      seq: 201,
+      phase: "building",
+      title: "任".repeat(120),
+      paused: 1,
+      pipeline_id: "plan-verify",
+    });
+    const longPipelineId = "very-long-custom-verification-pipeline-40";
+    const longPipelineGoal = makeTask({
+      key: "PIF-202",
+      seq: 202,
+      phase: "building",
+      title: "Long pipeline task title that must not push badges off the row",
+      paused: 1,
+      pipeline_id: longPipelineId,
+    });
+    const cjkChildDone = makeTask({ key: "PIF-203", seq: 203, phase: "done", title: "Done child", parent_key: "PIF-201" });
+    const cjkChildOpen = makeTask({ key: "PIF-204", seq: 204, phase: "building", title: "Open child", parent_key: "PIF-201" });
+    const pipeChildDone = makeTask({ key: "PIF-205", seq: 205, phase: "done", title: "Done child", parent_key: "PIF-202" });
+    const pipeChildOpen = makeTask({ key: "PIF-206", seq: 206, phase: "building", title: "Open child", parent_key: "PIF-202" });
+    const dataSource = makeDataSource({
+      tasks: [cjkGoal, cjkChildDone, cjkChildOpen, longPipelineGoal, pipeChildDone, pipeChildOpen],
+      cards: [
+        makeCard({ id: "card-201", task_key: "PIF-201" }),
+        makeCard({ id: "card-202", task_key: "PIF-202" }),
+      ],
+    });
+
+    let rendered: string[] = [];
+    const ctx = {
+      hasUI: true,
+      ui: {
+        notify: () => {},
+        custom: async (factory: any) => {
+          let result: any;
+          // Pass undefined theme to verify plain-text fallback emits zero ANSI escape sequences even on clipped rows.
+          const comp = await factory({ requestRender: () => {} }, undefined, {}, (r: any) => (result = r));
+          rendered = comp.render(80);
+          comp.handleInput("q");
+          return result;
+        },
+      },
+    } as any;
+
+    await openTaskBoardOverlay(ctx, dataSource, { maxHeight: 20 });
+
+    for (const line of rendered) {
+      expect(piVisibleWidth(line)).toBe(80);
+      expect(line).not.toContain("\x1b");
+    }
+
+    const cjkLine = rendered.find((line) => line.includes("PIF-201 [building]"));
+    expect(cjkLine).toBeDefined();
+    expect(cjkLine!.endsWith("│")).toBe(true);
+    expect(cjkLine).toContain("paused");
+    expect(cjkLine).toContain("plan-verify");
+    expect(cjkLine).toContain("goal 1/2 done");
+    expect(cjkLine).toContain("1 card");
+
+    // Full 40-char pipeline ID and all badges are preserved (via continuation rows when one row cannot fit them).
+    const longPipeIndex = rendered.findIndex((line) => line.includes("PIF-202 [building]"));
+    expect(longPipeIndex).toBeGreaterThanOrEqual(0);
+    const longPipeBlock = rendered.slice(longPipeIndex, longPipeIndex + 3).join("\n");
+    expect(longPipeBlock).toContain(longPipelineId);
+    expect(longPipeBlock).toContain("paused");
+    expect(longPipeBlock).toContain("goal 1/2 done");
+    expect(longPipeBlock).toContain("1 card");
+  });
+
+  it("never exceeds Pi's supplied width on narrow terminals (< 20 columns) and keeps the selected task visible at 80x12 terminal rows with a detail load error", async () => {
+    const tenTasks = Array.from({ length: 10 }, (_, i) =>
+      makeTask({ key: `PIF-${i + 1}`, seq: i + 1, phase: "building", title: `Task ${i + 1}` }),
+    );
+    const dataSource = makeDataSource({
+      tasks: tenTasks,
+      cards: [],
+      getTask: async () => {
+        throw new Error("Detail load failed");
+      },
+    });
+
+    const narrowRenders = new Map<number, string[]>();
+    let terminal12Render: string[] = [];
+    let maxHeight8Render: string[] = [];
+
+    const ctx = {
+      hasUI: true,
+      ui: {
+        notify: () => {},
+        custom: async (factory: any) => {
+          let result: any;
+          // Supply tui.terminal.rows = 12 without maxHeight to test production viewport height calculation.
+          const comp = await factory({ requestRender: () => {}, terminal: { rows: 12 } }, undefined, {}, (r: any) => (result = r));
+          for (const w of [19, 10, 4, 2, 1]) {
+            narrowRenders.set(w, comp.render(w));
+          }
+          comp.handleInput("\r"); // open details -> triggers detail load error
+          await Promise.resolve();
+          await Promise.resolve();
+          terminal12Render = comp.render(80);
+          comp.handleInput("q");
+          return result;
+        },
+      },
+    } as any;
+
+    await openTaskBoardOverlay(ctx, dataSource);
+
+    for (const [w, lines] of narrowRenders.entries()) {
+      for (const line of lines) {
+        expect(piVisibleWidth(line)).toBeLessThanOrEqual(w);
+        expect(line).not.toContain("\x1b");
+      }
+      if (w >= 2) {
+        expect(lines[0]!.startsWith("╭")).toBe(true);
+        expect(lines[0]!.endsWith("╮")).toBe(true);
+        expect(lines.at(-1)!.startsWith("╰")).toBe(true);
+        expect(lines.at(-1)!.endsWith("╯")).toBe(true);
+      }
+    }
+
+    expect(terminal12Render.length).toBeLessThanOrEqual(12);
+    for (const line of terminal12Render) {
+      expect(piVisibleWidth(line)).toBe(80);
+      expect(line).not.toContain("\x1b");
+    }
+    const joined12 = terminal12Render.join("\n");
+    expect(joined12).toContain("> PIF-1 [building] Task 1");
+    expect(joined12).toContain("Detail load failed");
+    expect(joined12).toContain("q/Esc: close");
+    expect(terminal12Render[0]!.startsWith("╭─")).toBe(true);
+    expect(terminal12Render.at(-1)!.startsWith("╰")).toBe(true);
+
+    // Also verify ultra-tight maxHeight: 8 still keeps the selected task, error status, and help bar visible.
+    const ctxTight = {
+      hasUI: true,
+      ui: {
+        notify: () => {},
+        custom: async (factory: any) => {
+          let result: any;
+          const comp = await factory({ requestRender: () => {} }, undefined, {}, (r: any) => (result = r));
+          comp.handleInput("\r");
+          await Promise.resolve();
+          await Promise.resolve();
+          maxHeight8Render = comp.render(80);
+          comp.handleInput("q");
+          return result;
+        },
+      },
+    } as any;
+    await openTaskBoardOverlay(ctxTight, dataSource, { maxHeight: 8 });
+    expect(maxHeight8Render.length).toBeLessThanOrEqual(8);
+    const joined8 = maxHeight8Render.join("\n");
+    expect(joined8).toContain("> PIF-1 [building] Task 1");
+    expect(joined8).toContain("Detail load failed");
+    expect(joined8).toContain("q/Esc: close");
   });
 });

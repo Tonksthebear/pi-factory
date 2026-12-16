@@ -35,11 +35,36 @@ export function canonicalOrResolveWithParent(targetPath: string, baseDir: string
   }
 }
 
+/** Whether a `path.relative()` result escapes its base directory (distinguishing `..` / `../` from filenames like `..foo`). */
+export function isOutsideRelative(rel: string): boolean {
+  return rel === ".." || rel.startsWith("../") || rel.startsWith("/");
+}
+
 export function isInsideProtectedDir(targetPath: string, baseDir: string, protectedRoot: string): boolean {
   const resolved = canonicalOrResolveWithParent(targetPath, baseDir);
   const canonicalRoot = canonicalOrResolve(protectedRoot);
-  const rel = relative(canonicalRoot, resolved);
-  return rel === "" || (!rel.startsWith("..") && !rel.startsWith("/"));
+  const rel = relative(canonicalRoot, resolved).replace(/\\/g, "/");
+  return rel === "" || !isOutsideRelative(rel);
+}
+
+/**
+ * Convert repository-relative protected-path globs into absolute Seatbelt subpaths rooted at `root`.
+ * Returns `null` if any rule uses glob syntax (`*`, `?`, `[...]`, `{...}`, `!(...)`, etc.) that
+ * OS Seatbelt `(subpath ...)` rules cannot represent faithfully, so shell execution fails closed.
+ */
+export function resolveProtectedWriteSubpaths(root: string, protectedPaths: readonly string[]): string[] | null {
+  const canonicalRoot = canonicalOrResolve(root);
+  const subpaths: string[] = [];
+  for (const rule of protectedPaths) {
+    const trimmed = rule.trim().replace(/\\/g, "/").replace(/^\.\//, "");
+    if (trimmed === "") continue;
+    const stripped = trimmed.replace(/\/\*\*$/, "").replace(/\/+$/, "");
+    if (stripped === "" || /[*?[\]{}!()@+]/.test(stripped) || stripped.split("/").includes("..")) {
+      return null;
+    }
+    subpaths.push(canonicalOrResolveWithParent(stripped, canonicalRoot));
+  }
+  return subpaths;
 }
 
 function escapeSeatbeltString(value: string): string {
@@ -105,20 +130,24 @@ export interface SandboxCommandOptions {
  */
 export function buildSandboxedCommand(
   command: string | readonly string[],
-  protectedDir: string,
+  protectedDirOrPolicy: string | ShellSandboxPolicy,
   options: SandboxCommandOptions = {},
 ): readonly string[] {
   const platform = options.platform ?? process.platform;
   const hasBinary = options.hasBinary ?? existsSync;
-  const protectedRoot = canonicalOrResolve(protectedDir);
+  const profile =
+    typeof protectedDirOrPolicy === "string"
+      ? seatbeltProfile(canonicalOrResolve(protectedDirOrPolicy))
+      : buildShellSandboxProfile(protectedDirOrPolicy);
   if (platform === "darwin" && hasBinary(MACOS_SANDBOX_EXEC)) {
-    const profile = seatbeltProfile(protectedRoot);
     return typeof command === "string"
       ? [MACOS_SANDBOX_EXEC, "-p", profile, "/bin/sh", "-c", command]
       : [MACOS_SANDBOX_EXEC, "-p", profile, ...command];
   }
+  const targetDesc =
+    typeof protectedDirOrPolicy === "string" ? canonicalOrResolve(protectedDirOrPolicy) : "protected paths";
   throw new SandboxUnavailableError(
-    `Shell credential sandbox is unavailable on platform "${platform}"; refusing to execute untrusted command with access to ${protectedRoot}.`,
+    `Shell credential sandbox is unavailable on platform "${platform}"; refusing to execute untrusted command with access to ${targetDesc}.`,
   );
 }
 

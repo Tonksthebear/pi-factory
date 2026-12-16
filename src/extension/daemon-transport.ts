@@ -90,8 +90,20 @@ export function registerDaemonFactoryExtension(
     }
   };
 
+  let deliveryRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  const failedDeliveries = new Map<number, { event: FactoryEvent; attempts: number }>();
+
+  const cancelDeliveryRetry = () => {
+    if (deliveryRetryTimer !== null) {
+      clearTimeout(deliveryRetryTimer);
+      deliveryRetryTimer = null;
+    }
+    failedDeliveries.clear();
+  };
+
   const clearClient = (target?: DaemonClient) => {
     if (target === undefined || activeClient === target) {
+      cancelDeliveryRetry();
       unsubscribeDaemonEvents?.();
       unsubscribeDaemonEvents = null;
       activeClient = null;
@@ -101,20 +113,67 @@ export function registerDaemonFactoryExtension(
 
   let handle!: FactoryExtensionHandle;
 
-  const recordEvent = (event: FactoryEvent, deliverWatch: boolean) => {
-    const duplicate = eventLog.some(
-      (existing) =>
-        existing.at === event.at &&
-        existing.kind === event.kind &&
-        existing.taskKey === event.taskKey &&
-        existing.body === event.body,
+  const recordEvent = (event: FactoryEvent, deliverWatch: boolean): boolean => {
+    const duplicate = eventLog.some((existing) =>
+      existing.id !== undefined && event.id !== undefined
+        ? existing.id === event.id
+        : existing.at === event.at &&
+          existing.kind === event.kind &&
+          existing.taskKey === event.taskKey &&
+          existing.body === event.body,
     );
     if (!duplicate) {
       eventLog.push(event);
       if (eventLog.length > maxEvents) eventLog.splice(0, eventLog.length - maxEvents);
     }
-    if (deliverWatch) {
-      handle.watch.deliverEvent(event);
+    if (!deliverWatch) return false;
+    try {
+      if (handle.watch.deliverEvent(event)) return true;
+      return event.id !== undefined && handle.watch.wasEventDelivered(event.id);
+    } catch {
+      return false;
+    }
+  };
+
+  const scheduleDeliveryRetry = (client: DaemonClient) => {
+    if (disposed || deliveryRetryTimer !== null || failedDeliveries.size === 0) return;
+    deliveryRetryTimer = setTimeout(() => {
+      deliveryRetryTimer = null;
+      if (disposed || activeClient !== client || client.isClosed) {
+        failedDeliveries.clear();
+        return;
+      }
+      const entries = [...failedDeliveries.values()].sort((a, b) => (a.event.id ?? 0) - (b.event.id ?? 0));
+      for (const entry of entries) {
+        if (recordEvent(entry.event, true)) {
+          failedDeliveries.delete(entry.event.id!);
+          void client.ackEvent(entry.event.id!).catch(() => undefined);
+          continue;
+        }
+        entry.attempts += 1;
+        if (entry.attempts >= 3) {
+          // Transient Pi rejection persisted: reconnect cleanly without advancing interactive_cursor.
+          failedDeliveries.clear();
+          client.close();
+          return;
+        }
+      }
+      if (failedDeliveries.size > 0) scheduleDeliveryRetry(client);
+    }, 25);
+    deliveryRetryTimer.unref?.();
+  };
+
+  const deliverAndAck = (client: DaemonClient, event: FactoryEvent) => {
+    const delivered = recordEvent(event, true);
+    if (delivered) {
+      if (event.id !== undefined) void client.ackEvent(event.id).catch(() => undefined);
+      return;
+    }
+    if (event.id !== undefined && typeof pi.sendMessage === "function" && !disposed) {
+      if (!failedDeliveries.has(event.id)) {
+        failedDeliveries.set(event.id, { event, attempts: 0 });
+      }
+      scheduleDeliveryRetry(client);
     }
   };
 
@@ -204,13 +263,13 @@ export function registerDaemonFactoryExtension(
       return null;
     }
 
-    let sub: { recent: FactoryEvent[]; unsubscribe: () => void };
+    let sub: { recent: FactoryEvent[]; replay: FactoryEvent[]; unsubscribe: () => void };
     const preAdoptionEvents: FactoryEvent[] = [];
     try {
       sub = await candidate.subscribeEvents((event) => {
         if (disposed) return;
         if (activeClient === candidate) {
-          recordEvent(event, true);
+          deliverAndAck(candidate, event);
           void handle.refresh();
         } else if (activeClient === null) {
           // Buffer live events that arrive while handshake is still completing; flush only if this candidate wins.
@@ -265,13 +324,24 @@ export function registerDaemonFactoryExtension(
     unsubscribeDaemonEvents?.();
     unsubscribeDaemonEvents = sub.unsubscribe;
 
+    const replayedIds = new Set<number>();
+    for (const replayEvent of sub.replay) {
+      if (replayEvent.id !== undefined) replayedIds.add(replayEvent.id);
+    }
     for (const recentEvent of sub.recent) {
+      if (recentEvent.id !== undefined && replayedIds.has(recentEvent.id)) continue;
       recordEvent(recentEvent, false);
+    }
+    for (const replayEvent of sub.replay) {
+      deliverAndAck(candidate, replayEvent);
     }
     if (preAdoptionEvents.length > 0) {
       for (const bufferedEvent of preAdoptionEvents) {
-        recordEvent(bufferedEvent, true);
+        if (bufferedEvent.id !== undefined && replayedIds.has(bufferedEvent.id)) continue;
+        deliverAndAck(candidate, bufferedEvent);
       }
+      void handle.refresh();
+    } else if (sub.replay.length > 0) {
       void handle.refresh();
     }
 
@@ -409,6 +479,20 @@ export function registerDaemonFactoryExtension(
         vouched: requiresThreadIdentity ? matchedIdentity !== null : (base.vouched ?? true),
         ownTaskKeys: matchedIdentity?.ownTaskKeys ?? base.ownTaskKeys ?? [],
         ownProjectIds: matchedIdentity?.ownProjectIds ?? base.ownProjectIds ?? [],
+        ...(matchedIdentity?.protectedPathRules && matchedIdentity.protectedPathRules.length > 0 && base.protectedPathRules === undefined
+          ? { protectedPathRules: matchedIdentity.protectedPathRules }
+          : {}),
+        resolveProtectedPathRules:
+          base.resolveProtectedPathRules ??
+          (async (cwd: string) => {
+            try {
+              const client = activeClient !== null && !activeClient.isClosed ? activeClient : await connectExisting();
+              if (client === null) return matchedIdentity?.protectedPathRules ?? [];
+              return await client.protectedPathRules(cwd);
+            } catch {
+              return matchedIdentity?.protectedPathRules ?? [];
+            }
+          }),
         resolveLiveOwnership:
           base.resolveLiveOwnership ??
           (async () => {

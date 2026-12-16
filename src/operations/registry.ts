@@ -18,7 +18,7 @@ export interface Services {
  * Which threads see an operation's tool: any (every thread, and the person's own Pi session), worker (a task's
  * worker), reviewer (a gate's independent reviewer).
  */
-export type Role = "any" | "worker" | "reviewer";
+export type Role = "any" | "worker" | "reviewer" | "orchestrator";
 
 /** On a surface (true), or not, with the reason. */
 export type Surface = true | { omitted: string };
@@ -47,7 +47,7 @@ export const operation = <I extends z.ZodObject, R>(op: Operation<I, R>): AnyOpe
 
 export const toolName = (op: AnyOperation) => `factory_${op.name.replace(/-/g, "_")}`;
 const onSurface = (surface: Surface) => surface === true;
-const ROLES: readonly Role[] = ["any", "worker", "reviewer"];
+const ROLES: readonly Role[] = ["any", "worker", "reviewer", "orchestrator"];
 /**
  * Whether a thread of `role` sees the operation's tool. "any" reaches the person's session and workers, never a
  * reviewer: a reviewer judges one gate item and gets only the operations that name its role.

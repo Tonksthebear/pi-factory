@@ -36,6 +36,17 @@ export interface ProjectRoleAgentRow {
   updated_at: number;
 }
 
+export type CardHolderKind = "orchestrator" | "lead" | "slice" | "delegate" | "human";
+
+export interface CardEscalationHop {
+  fromKind: CardHolderKind;
+  fromThreadId: string | null;
+  toKind: CardHolderKind;
+  toThreadId: string | null;
+  reason: string | null;
+  at: number;
+}
+
 export interface TaskRow {
   key: string;
   project_id: string;
@@ -46,9 +57,20 @@ export interface TaskRow {
   pipeline_json: string;
   pipeline_id: string | null;
   parent_key: string | null;
+  slice_id: number | null;
   scope_json: string;
   exclusive: number;
   protected_paths_json: string;
+  depends_on_json: string;
+  priority: number;
+  paused: number;
+  request: string | null;
+  unblocks_json: string;
+  regresses_json: string;
+  shaping_review: number;
+  shaped_kind: "single" | "goal" | null;
+  proposal_json: string | null;
+  target_pipeline_id: string | null;
   phase: TaskPhase;
   slot_waiting: number;
   stage_index: number;
@@ -148,6 +170,8 @@ export interface SliceRow {
   name: string;
   lead_thread_id: string | null;
   lead_gen: number;
+  scope_json: string;
+  labels_json: string;
   created_at: number;
 }
 
@@ -155,9 +179,14 @@ export interface ThreadWatchRow {
   id: string;
   thread_id: string;
   project_id: string | null;
-  scope_kind: "task" | "project" | "personal" | "github";
+  scope_kind: "task" | "project" | "pipeline" | "personal" | "github";
   scope: string;
   role: string | null;
+  kinds_json: string;
+  mode: "queue" | "steer";
+  until: "task-end" | "never";
+  cursor: number;
+  interactive_cursor: number;
   created_at: number;
 }
 
@@ -175,7 +204,7 @@ export interface TestRunRow {
 export interface ThreadLinkRow {
   thread_id: string;
   task_key: string;
-  kind: "worker" | "reviewer";
+  kind: "worker" | "reviewer" | "orchestrator";
   stage_index: number;
   retired: number;
   created_at: number;
@@ -191,6 +220,7 @@ export interface GateRunRow {
   item_index: number;
   waiting_thread_id: string | null;
   waiting_card_id: string | null;
+  submitter_model_json: string | null;
   created_at: number;
   ended_at: number | null;
 }
@@ -219,23 +249,62 @@ export interface CardRow {
   answer: string | null;
   note: string | null;
   answered_by: string | null;
+  holder_kind: CardHolderKind;
+  holder_thread_id: string | null;
+  hand_up_reason: string | null;
+  stop_card: number;
+  person_only: number;
+  escalation_json: string;
   created_at: number;
   answered_at: number | null;
+}
+
+export interface ThreadDeliveryRow {
+  id: number;
+  request_id: string;
+  from_actor: string;
+  to_thread_id: string;
+  task_key: string | null;
+  body: string;
+  status: "pending" | "done" | "failed";
+  attempts: number;
+  error: string | null;
+  created_at: number;
+  done_at: number | null;
 }
 
 export interface EffectRow {
   id: number;
   task_key: string;
-  kind: "message" | "start_worker" | "stop_thread" | "cleanup";
+  kind: "message" | "start_worker" | "start_orchestrator" | "stop_thread" | "cleanup";
   thread_id: string | null;
   stage_index: number | null;
   body: string | null;
   role: SwapRole | null;
+  card_id: string | null;
   status: "pending" | "done" | "failed";
   error: string | null;
   created_at: number;
   done_at: number | null;
   attempts: number;
+}
+
+export interface TaskAmendmentRow {
+  id: number;
+  task_key: string;
+  old_brief: string;
+  old_proofs_json: string;
+  new_brief: string;
+  new_proofs_json: string;
+  actor: string;
+  created_at: number;
+}
+
+export interface TaskReworkLinkRow {
+  id: number;
+  task_key: string;
+  regresses_key: string;
+  created_at: number;
 }
 
 export interface EventRow {
@@ -384,17 +453,31 @@ export class Store {
     pipelineJson: string;
     pipelineId?: string | null;
     parentKey?: string | null;
+    sliceId?: number | null;
+    orchestratorThreadId?: string | null;
+    leadThreadId?: string | null;
     scopeJson?: string;
     exclusive?: boolean;
     protectedPathsJson?: string;
+    phase?: TaskPhase;
+    dependsOnJson?: string;
+    priority?: number;
+    paused?: boolean;
+    request?: string | null;
+    unblocksJson?: string;
+    regressesJson?: string;
+    shapingReview?: boolean;
   }): void {
     const now = this.now();
     this.db
       .prepare(
         `INSERT INTO tasks (
-           key, project_id, seq, title, brief, proofs_json, pipeline_json, pipeline_id, parent_key,
-           scope_json, exclusive, protected_paths_json, phase, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)`,
+           key, project_id, seq, title, brief, proofs_json, pipeline_json, pipeline_id, parent_key, slice_id,
+           orchestrator_thread_id, lead_thread_id, lead_gen,
+           scope_json, exclusive, protected_paths_json,
+           depends_on_json, priority, paused, request, unblocks_json, regresses_json, shaping_review,
+           phase, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         row.key,
@@ -406,12 +489,57 @@ export class Store {
         row.pipelineJson,
         row.pipelineId ?? null,
         row.parentKey ?? null,
+        row.sliceId ?? null,
+        row.orchestratorThreadId ?? null,
+        row.leadThreadId ?? null,
+        row.leadThreadId ? 1 : 0,
         row.scopeJson ?? "[]",
         row.exclusive ? 1 : 0,
         row.protectedPathsJson ?? "[]",
+        row.dependsOnJson ?? "[]",
+        row.priority ?? 0,
+        row.paused ? 1 : 0,
+        row.request ?? null,
+        row.unblocksJson ?? "[]",
+        row.regressesJson ?? "[]",
+        row.shapingReview ? 1 : 0,
+        row.phase ?? "queued",
         now,
         now,
       );
+  }
+  insertAmendment(row: {
+    taskKey: string;
+    oldBrief: string;
+    oldProofsJson: string;
+    newBrief: string;
+    newProofsJson: string;
+    actor: string;
+  }): number {
+    const result = this.db
+      .prepare(
+        `INSERT INTO task_amendments (task_key, old_brief, old_proofs_json, new_brief, new_proofs_json, actor, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(row.taskKey, row.oldBrief, row.oldProofsJson, row.newBrief, row.newProofsJson, row.actor, this.now());
+    return Number(result.lastInsertRowid);
+  }
+  amendments(taskKey: string): TaskAmendmentRow[] {
+    return this.db.prepare("SELECT * FROM task_amendments WHERE task_key = ? ORDER BY id").all(taskKey) as TaskAmendmentRow[];
+  }
+  insertReworkLink(taskKey: string, regressesKey: string): void {
+    this.db
+      .prepare("INSERT OR IGNORE INTO task_rework_links (task_key, regresses_key, created_at) VALUES (?, ?, ?)")
+      .run(taskKey, regressesKey, this.now());
+  }
+  reworkLinksFor(taskKey: string): TaskReworkLinkRow[] {
+    return this.db.prepare("SELECT * FROM task_rework_links WHERE task_key = ? ORDER BY id").all(taskKey) as TaskReworkLinkRow[];
+  }
+  regressionsOf(targetKey: string): TaskReworkLinkRow[] {
+    return this.db.prepare("SELECT * FROM task_rework_links WHERE regresses_key = ? ORDER BY id").all(targetKey) as TaskReworkLinkRow[];
+  }
+  tasksInSlice(sliceId: number): TaskRow[] {
+    return this.db.prepare("SELECT * FROM tasks WHERE slice_id = ? ORDER BY created_at, seq").all(sliceId) as TaskRow[];
   }
   childTasks(parentKey: string): TaskRow[] {
     return this.db.prepare("SELECT * FROM tasks WHERE parent_key = ? ORDER BY created_at, seq").all(parentKey) as TaskRow[];
@@ -447,11 +575,16 @@ export class Store {
   retireThread(threadId: string): void {
     this.db.prepare("UPDATE task_threads SET retired = 1 WHERE thread_id = ?").run(threadId);
   }
+  updateThreadStage(threadId: string, stageIndex: number): void {
+    this.db.prepare("UPDATE task_threads SET stage_index = ? WHERE thread_id = ?").run(stageIndex, threadId);
+  }
 
   // ── gate runs ─────────────────────────────────────────────────────────────────────────────────────────────────
 
-  insertRun(row: { taskKey: string; stageIndex: number; round: number; commit: string }): number {
-    const result = this.db.prepare("INSERT INTO gate_runs (task_key, stage_index, round, commit_sha, status, created_at) VALUES (?, ?, ?, ?, 'running', ?)").run(row.taskKey, row.stageIndex, row.round, row.commit, this.now());
+  insertRun(row: { taskKey: string; stageIndex: number; round: number; commit: string; submitterModelJson?: string | null }): number {
+    const result = this.db
+      .prepare("INSERT INTO gate_runs (task_key, stage_index, round, commit_sha, status, submitter_model_json, created_at) VALUES (?, ?, ?, ?, 'running', ?, ?)")
+      .run(row.taskKey, row.stageIndex, row.round, row.commit, row.submitterModelJson ?? null, this.now());
     return Number(result.lastInsertRowid);
   }
   run(id: number): GateRunRow | null {
@@ -480,10 +613,73 @@ export class Store {
 
   // ── cards ─────────────────────────────────────────────────────────────────────────────────────────────────────
 
-  insertCard(row: { id: string; taskKey: string; kind: CardRow["kind"]; threadId: string | null; runId: number | null; itemId: string | null; question: string; options: { id: string; label: string }[] }): void {
+  insertCard(row: {
+    id: string;
+    taskKey: string;
+    kind: CardRow["kind"];
+    threadId: string | null;
+    runId: number | null;
+    itemId: string | null;
+    question: string;
+    options: { id: string; label: string }[];
+    holderKind?: CardHolderKind;
+    holderThreadId?: string | null;
+    handUpReason?: string | null;
+    stopCard?: boolean;
+    personOnly?: boolean;
+    escalationJson?: string;
+  }): void {
     this.db
-      .prepare("INSERT INTO cards (id, task_key, kind, thread_id, run_id, item_id, question, options_json, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'open', ?)")
-      .run(row.id, row.taskKey, row.kind, row.threadId, row.runId, row.itemId, row.question, JSON.stringify(row.options), this.now());
+      .prepare(
+        `INSERT INTO cards (
+           id, task_key, kind, thread_id, run_id, item_id, question, options_json, status,
+           holder_kind, holder_thread_id, hand_up_reason, stop_card, person_only, escalation_json, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        row.id,
+        row.taskKey,
+        row.kind,
+        row.threadId,
+        row.runId,
+        row.itemId,
+        row.question,
+        JSON.stringify(row.options),
+        row.holderKind ?? "human",
+        row.holderThreadId ?? null,
+        row.handUpReason ?? null,
+        row.stopCard ? 1 : 0,
+        row.personOnly ? 1 : 0,
+        row.escalationJson ?? "[]",
+        this.now(),
+      );
+  }
+  updateCardHolder(
+    id: string,
+    patch: { holderKind: CardHolderKind; holderThreadId: string | null; handUpReason?: string | null; escalationJson?: string },
+  ): boolean {
+    return (
+      this.db
+        .prepare(
+          `UPDATE cards
+           SET holder_kind = ?,
+               holder_thread_id = ?,
+               hand_up_reason = ?,
+               escalation_json = COALESCE(?, escalation_json)
+           WHERE id = ? AND status = 'open'`,
+        )
+        .run(patch.holderKind, patch.holderThreadId, patch.handUpReason ?? null, patch.escalationJson ?? null, id).changes === 1
+    );
+  }
+  openCardsHeldBy(threadId: string, filter: { projectId?: string; taskKey?: string; holderKind?: CardHolderKind } = {}): CardRow[] {
+    const where = ["cards.status = 'open'", "cards.holder_thread_id = ?"];
+    const params: unknown[] = [threadId];
+    if (filter.taskKey !== undefined) (where.push("cards.task_key = ?"), params.push(filter.taskKey));
+    if (filter.holderKind !== undefined) (where.push("cards.holder_kind = ?"), params.push(filter.holderKind));
+    if (filter.projectId !== undefined) (where.push("tasks.project_id = ?"), params.push(filter.projectId));
+    return this.db
+      .prepare(`SELECT cards.* FROM cards JOIN tasks ON tasks.key = cards.task_key WHERE ${where.join(" AND ")} ORDER BY cards.created_at, cards.id`)
+      .all(...params) as CardRow[];
   }
   card(id: string): CardRow | null {
     return (this.db.prepare("SELECT * FROM cards WHERE id = ?").get(id) as CardRow | undefined) ?? null;
@@ -502,13 +698,19 @@ export class Store {
   cancelCards(taskKey: string): void {
     this.db.prepare("UPDATE cards SET status = 'cancelled' WHERE task_key = ? AND status = 'open'").run(taskKey);
   }
+  cancelCardsByThread(taskKey: string, threadId: string): void {
+    this.db.prepare("UPDATE cards SET status = 'cancelled' WHERE task_key = ? AND thread_id = ? AND status = 'open'").run(taskKey, threadId);
+  }
+  cancelStopCards(taskKey: string): void {
+    this.db.prepare("UPDATE cards SET status = 'cancelled' WHERE task_key = ? AND status = 'open' AND (stop_card = 1 OR person_only = 1)").run(taskKey);
+  }
 
   // ── effects (the outbox) ────────────────────────────────────────────────────────────────────────────────────────
 
-  insertEffect(row: { taskKey: string; kind: EffectRow["kind"]; threadId?: string | null; stageIndex?: number | null; body?: string | null; role?: SwapRole | null }): number {
+  insertEffect(row: { taskKey: string; kind: EffectRow["kind"]; threadId?: string | null; stageIndex?: number | null; body?: string | null; role?: SwapRole | null; cardId?: string | null }): number {
     const result = this.db
-      .prepare("INSERT INTO effects (task_key, kind, thread_id, stage_index, body, role, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
-      .run(row.taskKey, row.kind, row.threadId ?? null, row.stageIndex ?? null, row.body ?? null, row.role ?? null, this.now());
+      .prepare("INSERT INTO effects (task_key, kind, thread_id, stage_index, body, role, card_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+      .run(row.taskKey, row.kind, row.threadId ?? null, row.stageIndex ?? null, row.body ?? null, row.role ?? null, row.cardId ?? null, this.now());
     return Number(result.lastInsertRowid);
   }
   pendingEffects(): EffectRow[] {
@@ -549,6 +751,69 @@ export class Store {
   }
   events(taskKey: string): EventRow[] {
     return this.db.prepare("SELECT * FROM events WHERE task_key = ? ORDER BY id").all(taskKey) as EventRow[];
+  }
+  latestEventId(): number {
+    const row = this.db.prepare("SELECT COALESCE(MAX(id), 0) AS max_id FROM events").get() as { max_id: number } | undefined;
+    return row?.max_id ?? 0;
+  }
+  eventsSince(filter: {
+    since?: number;
+    taskKey?: string;
+    projectId?: string;
+    scope?: { taskKeys: readonly string[]; projectIds: readonly string[]; pipelines: readonly { pipelineId: string; projectId: string | null }[] };
+    limit?: number;
+  } = {}): EventRow[] {
+    const where: string[] = [];
+    const params: unknown[] = [];
+    if (filter.since !== undefined) {
+      where.push("events.id > ?");
+      params.push(filter.since);
+    }
+    if (filter.taskKey !== undefined) {
+      where.push("events.task_key = ?");
+      params.push(filter.taskKey);
+    }
+    if (filter.projectId !== undefined) {
+      where.push("tasks.project_id = ?");
+      params.push(filter.projectId);
+    }
+    let needsTaskJoin = filter.projectId !== undefined;
+    if (filter.scope !== undefined) {
+      const clauses: string[] = [];
+      if (filter.scope.taskKeys.length > 0) {
+        clauses.push(`events.task_key IN (${filter.scope.taskKeys.map(() => "?").join(", ")})`);
+        params.push(...filter.scope.taskKeys);
+      }
+      if (filter.scope.projectIds.length > 0) {
+        needsTaskJoin = true;
+        clauses.push(`tasks.project_id IN (${filter.scope.projectIds.map(() => "?").join(", ")})`);
+        params.push(...filter.scope.projectIds);
+      }
+      for (const pipe of filter.scope.pipelines) {
+        needsTaskJoin = true;
+        if (pipe.projectId === null) {
+          clauses.push("tasks.pipeline_id = ?");
+          params.push(pipe.pipelineId);
+        } else {
+          clauses.push("(tasks.pipeline_id = ? AND tasks.project_id = ?)");
+          params.push(pipe.pipelineId, pipe.projectId);
+        }
+      }
+      if (clauses.length === 0) return [];
+      where.push(`(${clauses.join(" OR ")})`);
+    }
+    const limit = Math.max(1, Math.min(200, filter.limit ?? 100));
+    const join = needsTaskJoin ? "LEFT JOIN tasks ON tasks.key = events.task_key" : "";
+    const whereClause = where.length === 0 ? "" : `WHERE ${where.join(" AND ")}`;
+    if (filter.since === undefined) {
+      const rows = this.db
+        .prepare(`SELECT events.* FROM events ${join} ${whereClause} ORDER BY events.id DESC LIMIT ?`)
+        .all(...params, limit) as EventRow[];
+      return rows.reverse();
+    }
+    return this.db
+      .prepare(`SELECT events.* FROM events ${join} ${whereClause} ORDER BY events.id ASC LIMIT ?`)
+      .all(...params, limit) as EventRow[];
   }
 
   // ── thread tokens ─────────────────────────────────────────────────────────────────────────────────────────────
@@ -803,6 +1068,9 @@ export class Store {
   projectDelegatesByThread(threadId: string): ProjectDelegateRow[] {
     return this.db.prepare("SELECT * FROM project_delegates WHERE thread_id = ? ORDER BY project_id").all(threadId) as ProjectDelegateRow[];
   }
+  clearProjectDelegate(projectId: string): boolean {
+    return this.db.prepare("DELETE FROM project_delegates WHERE project_id = ?").run(projectId).changes === 1;
+  }
   setTaskLead(taskKey: string, threadId: string | null): void {
     this.db.prepare("UPDATE tasks SET lead_thread_id = ?, lead_gen = lead_gen + 1, updated_at = ? WHERE key = ?").run(threadId, this.now(), taskKey);
   }
@@ -812,14 +1080,17 @@ export class Store {
     }
     return this.db.prepare("SELECT * FROM tasks WHERE lead_thread_id = ? AND phase NOT IN ('done', 'cancelled') ORDER BY created_at, seq").all(threadId) as TaskRow[];
   }
-  insertSlice(row: { projectId: string; name: string; leadThreadId?: string | null }): SliceRow {
+  insertSlice(row: { projectId: string; name: string; leadThreadId?: string | null; scopeJson?: string; labelsJson?: string }): SliceRow {
     const result = this.db
-      .prepare("INSERT INTO slices (project_id, name, lead_thread_id, lead_gen, created_at) VALUES (?, ?, ?, ?, ?)")
-      .run(row.projectId, row.name, row.leadThreadId ?? null, row.leadThreadId ? 1 : 0, this.now());
+      .prepare("INSERT INTO slices (project_id, name, lead_thread_id, lead_gen, scope_json, labels_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
+      .run(row.projectId, row.name, row.leadThreadId ?? null, row.leadThreadId ? 1 : 0, row.scopeJson ?? "[]", row.labelsJson ?? "[]", this.now());
     return this.slice(Number(result.lastInsertRowid))!;
   }
   slice(id: number): SliceRow | null {
     return (this.db.prepare("SELECT * FROM slices WHERE id = ?").get(id) as SliceRow | undefined) ?? null;
+  }
+  slices(projectId: string): SliceRow[] {
+    return this.db.prepare("SELECT * FROM slices WHERE project_id = ? ORDER BY created_at, id").all(projectId) as SliceRow[];
   }
   sliceByName(projectId: string, name: string): SliceRow | null {
     return (this.db.prepare("SELECT * FROM slices WHERE project_id = ? AND lower(name) = lower(?)").get(projectId, name) as SliceRow | undefined) ?? null;
@@ -839,17 +1110,65 @@ export class Store {
 
   // ── thread watches ────────────────────────────────────────────────────────────────────────────────────────────
 
-  addWatch(row: { id: string; threadId: string; projectId: string | null; scopeKind: ThreadWatchRow["scope_kind"]; scope: string; role?: string | null }): ThreadWatchRow {
+  addWatch(row: {
+    id: string;
+    threadId: string;
+    projectId: string | null;
+    scopeKind: ThreadWatchRow["scope_kind"];
+    scope: string;
+    role?: string | null;
+    kindsJson?: string;
+    mode?: "queue" | "steer";
+    until?: "task-end" | "never";
+    cursor?: number;
+  }): ThreadWatchRow {
+    const initialCursor = row.cursor ?? 0;
     this.db
-      .prepare("INSERT INTO thread_watches (id, thread_id, project_id, scope_kind, scope, role, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
-      .run(row.id, row.threadId, row.projectId, row.scopeKind, row.scope, row.role ?? null, this.now());
+      .prepare(
+        `INSERT INTO thread_watches (id, thread_id, project_id, scope_kind, scope, role, kinds_json, mode, until, cursor, interactive_cursor, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        row.id,
+        row.threadId,
+        row.projectId,
+        row.scopeKind,
+        row.scope,
+        row.role ?? null,
+        row.kindsJson ?? "[]",
+        row.mode ?? "queue",
+        row.until ?? "never",
+        initialCursor,
+        initialCursor,
+        this.now(),
+      );
     return this.watch(row.id)!;
   }
   watch(id: string): ThreadWatchRow | null {
     return (this.db.prepare("SELECT * FROM thread_watches WHERE id = ?").get(id) as ThreadWatchRow | undefined) ?? null;
   }
+  allWatches(): ThreadWatchRow[] {
+    return this.db.prepare("SELECT * FROM thread_watches ORDER BY created_at, id").all() as ThreadWatchRow[];
+  }
   removeWatch(id: string): boolean {
     return this.db.prepare("DELETE FROM thread_watches WHERE id = ?").run(id).changes === 1;
+  }
+  removeWatchesByRole(projectId: string, role: string): number {
+    return this.db.prepare("DELETE FROM thread_watches WHERE project_id = ? AND role = ?").run(projectId, role).changes;
+  }
+  updateWatchCursor(id: string, threadId: string, cursor: number): boolean {
+    return (
+      this.db
+        .prepare("UPDATE thread_watches SET cursor = ? WHERE id = ? AND thread_id = ? AND cursor < ?")
+        .run(cursor, id, threadId, cursor).changes === 1
+    );
+  }
+  updateWatchInteractiveCursor(id: string, threadId: string, cursor: number): boolean {
+    return (
+      this.db
+        .prepare("UPDATE thread_watches SET interactive_cursor = ? WHERE id = ? AND thread_id = ? AND interactive_cursor < ?")
+        .run(cursor, id, threadId, cursor).changes === 1
+    );
   }
   watchesForThread(threadId: string): ThreadWatchRow[] {
     return this.db.prepare("SELECT * FROM thread_watches WHERE thread_id = ? ORDER BY created_at, id").all(threadId) as ThreadWatchRow[];
@@ -876,5 +1195,48 @@ export class Store {
       return this.db.prepare("SELECT * FROM test_runs WHERE task_key = ? AND commit_sha = ? ORDER BY created_at, id").all(taskKey, commitSha) as TestRunRow[];
     }
     return this.db.prepare("SELECT * FROM test_runs WHERE task_key = ? ORDER BY created_at, id").all(taskKey) as TestRunRow[];
+  }
+
+  // ── thread deliveries (outbox for tell) ─────────────────────────────────────────────────────────────────────
+
+  insertThreadDelivery(row: {
+    requestId: string;
+    fromActor: string;
+    toThreadId: string;
+    taskKey: string | null;
+    body: string;
+  }): number {
+    const result = this.db
+      .prepare(
+        `INSERT INTO thread_deliveries (request_id, from_actor, to_thread_id, task_key, body, status, attempts, created_at)
+         VALUES (?, ?, ?, ?, ?, 'pending', 0, ?)`,
+      )
+      .run(row.requestId, row.fromActor, row.toThreadId, row.taskKey, row.body, this.now());
+    return Number(result.lastInsertRowid);
+  }
+  pendingThreadDeliveries(): ThreadDeliveryRow[] {
+    return this.db.prepare("SELECT * FROM thread_deliveries WHERE status = 'pending' ORDER BY id").all() as ThreadDeliveryRow[];
+  }
+  settleThreadDelivery(id: number): boolean {
+    return this.db.prepare("UPDATE thread_deliveries SET status = 'done', error = NULL, done_at = ? WHERE id = ? AND status = 'pending'").run(this.now(), id).changes === 1;
+  }
+  failThreadDelivery(id: number, error: string, limit: number): "pending" | "failed" | null {
+    const row = this.db
+      .prepare(
+        `UPDATE thread_deliveries
+         SET attempts = attempts + 1,
+             error = ?,
+             status = CASE WHEN attempts + 1 >= ? THEN 'failed' ELSE 'pending' END,
+             done_at = CASE WHEN attempts + 1 >= ? THEN ? ELSE NULL END
+         WHERE id = ? AND status = 'pending'
+         RETURNING status`,
+      )
+      .get(error, limit, limit, this.now(), id) as { status: "pending" | "failed" } | undefined;
+    return row?.status ?? null;
+  }
+  requeueFailedThreadDeliveries(): ThreadDeliveryRow[] {
+    return this.db
+      .prepare("UPDATE thread_deliveries SET status = 'pending', attempts = 0, done_at = NULL WHERE status = 'failed' RETURNING *")
+      .all() as ThreadDeliveryRow[];
   }
 }

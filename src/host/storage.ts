@@ -24,13 +24,26 @@ export function migrate(db: SqlDatabase, migrations: readonly string[]): void {
       throw new MigrationMismatch(`Migration ${position} differs from the one this database applied. Migrations are append-only: add a new migration instead of editing or reordering one.`);
     }
   });
+  if (applied.length === migrations.length) return;
   const insert = db.prepare("INSERT INTO factory_migrations (idx, sql, applied_at) VALUES (?, ?, ?)");
-  for (let idx = applied.length; idx < migrations.length; idx += 1) {
-    const sql = migrations[idx]!;
-    db.transaction(() => {
-      db.exec(sql);
-      insert.run(idx, sql, Date.now());
-    })();
+  // Follow SQLite's table-rebuild procedure: disable foreign_keys outside the transaction for pending migrations,
+  // verify PRAGMA foreign_key_check INSIDE each transaction before inserting the ledger row so any violation
+  // rolls back both the DDL and the ledger entry, and always re-enable foreign_keys.
+  db.exec("PRAGMA foreign_keys = OFF");
+  try {
+    for (let idx = applied.length; idx < migrations.length; idx += 1) {
+      const sql = migrations[idx]!;
+      db.transaction(() => {
+        db.exec(sql);
+        const fkIssues = db.prepare("PRAGMA foreign_key_check").all();
+        if (fkIssues.length > 0) {
+          throw new MigrationMismatch(`Foreign key check failed in migration ${idx} (${fkIssues.length} violations).`);
+        }
+        insert.run(idx, sql, Date.now());
+      })();
+    }
+  } finally {
+    db.exec("PRAGMA foreign_keys = ON");
   }
 }
 

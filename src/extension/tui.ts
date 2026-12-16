@@ -3,7 +3,9 @@
 // - Interactive task board overlay (`ctx.ui.custom`) with viewport scroll window and stale-request cancellation
 // - Open-card answer modal (`ctx.ui.select`)
 // - Quick `swap-thread` model picker (`ctx.ui.select`)
-import type { ExtensionContext, ExtensionUIContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionContext, ExtensionUIContext, ThemeColor } from "@earendil-works/pi-coding-agent";
+import { stripTerminalSequences, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+import { cardHolderLabel } from "../engine/delegation.js";
 import type { TaskDetail } from "../engine/engine.js";
 import type { FactoryEvent, ProviderModels } from "../host/types.js";
 import type { CardRow, TaskRow } from "../store/store.js";
@@ -33,32 +35,130 @@ export interface TaskBoardOptions {
   maxHeight?: number;
 }
 
-const ACTIVE_PHASES = new Set(["building", "gating", "merging"]);
+const ACTIVE_PHASES = new Set(["shaping", "building", "gating", "merging"]);
+const QUEUED_PHASES = new Set(["drafting", "queued"]);
 const DONE_PHASES = new Set(["done", "cancelled"]);
 const FILTER_ORDER: readonly TaskBoardFilter[] = ["active", "queued", "done", "all"];
 
+/** Order tasks as a goal tree: each parent goal is immediately followed by its child tasks. */
+export function orderTaskTree(tasks: readonly TaskRow[]): { task: TaskRow; depth: number }[] {
+  const byKey = new Map(tasks.map((t) => [t.key, t]));
+  const childrenByParent = new Map<string, TaskRow[]>();
+  const roots: TaskRow[] = [];
+  for (const task of tasks) {
+    if (task.parent_key !== null && byKey.has(task.parent_key)) {
+      const bucket = childrenByParent.get(task.parent_key) ?? [];
+      bucket.push(task);
+      childrenByParent.set(task.parent_key, bucket);
+    } else {
+      roots.push(task);
+    }
+  }
+  const ordered: { task: TaskRow; depth: number }[] = [];
+  const visited = new Set<string>();
+  const visit = (task: TaskRow, depth: number) => {
+    if (visited.has(task.key)) return;
+    visited.add(task.key);
+    ordered.push({ task, depth });
+    for (const child of childrenByParent.get(task.key) ?? []) {
+      visit(child, depth + 1);
+    }
+  };
+  for (const root of roots) visit(root, 0);
+  for (const task of tasks) visit(task, 0);
+  return ordered;
+}
+
+export function filterTaskTree(tasks: readonly TaskRow[], filter: TaskBoardFilter): { task: TaskRow; depth: number }[] {
+  const filtered =
+    filter === "active"
+      ? tasks.filter((task) => ACTIVE_PHASES.has(task.phase))
+      : filter === "queued"
+        ? tasks.filter((task) => QUEUED_PHASES.has(task.phase))
+        : filter === "done"
+          ? tasks.filter((task) => DONE_PHASES.has(task.phase))
+          : [...tasks];
+  return orderTaskTree(filtered);
+}
+
 export function filterTasks(tasks: readonly TaskRow[], filter: TaskBoardFilter): TaskRow[] {
-  if (filter === "active") return tasks.filter((task) => ACTIVE_PHASES.has(task.phase));
-  if (filter === "queued") return tasks.filter((task) => task.phase === "queued");
-  if (filter === "done") return tasks.filter((task) => DONE_PHASES.has(task.phase));
-  return [...tasks];
+  return filterTaskTree(tasks, filter).map((entry) => entry.task);
 }
 
 function truncateLine(text: string, width: number): string {
   if (width <= 0) return "";
-  if (text.length <= width) return text;
-  if (width === 1) return text.slice(0, 1);
-  return `${text.slice(0, width - 1)}…`;
+  const truncated = truncateToWidth(text, width, "…");
+  return text.includes("\x1b") ? truncated : stripTerminalSequences(truncated);
+}
+
+interface SafeTheme {
+  readonly enabled: boolean;
+  fg(color: ThemeColor, text: string): string;
+  bold(text: string): string;
+}
+
+function createSafeTheme(rawTheme: unknown): SafeTheme {
+  const candidate = rawTheme as { fg?: unknown; bold?: unknown } | null | undefined;
+  const fgFn =
+    typeof candidate?.fg === "function"
+      ? (candidate.fg as (color: ThemeColor, text: string) => string).bind(candidate)
+      : null;
+  const boldFn =
+    typeof candidate?.bold === "function"
+      ? (candidate.bold as (text: string) => string).bind(candidate)
+      : null;
+  return {
+    enabled: fgFn !== null || boldFn !== null,
+    fg(color: ThemeColor, text: string): string {
+      if (!fgFn || text.length === 0) return text;
+      try {
+        return fgFn(color, text);
+      } catch {
+        return text;
+      }
+    },
+    bold(text: string): string {
+      if (!boldFn || text.length === 0) return text;
+      try {
+        return boldFn(text);
+      } catch {
+        return text;
+      }
+    },
+  };
+}
+
+function phaseThemeColor(phase: string): ThemeColor {
+  if (phase === "done") return "success";
+  if (ACTIVE_PHASES.has(phase)) return "accent";
+  if (phase === "cancelled") return "error";
+  return "muted";
+}
+
+function buildHelpLines(detailOpen: boolean, innerWidth: number): string[] {
+  const singleLine = detailOpen
+    ? "j/k: select  J/K,[/]: scroll  1-4/Tab: filter  Enter: details  c: card  s: swap  r: refresh  q/Esc: close"
+    : "j/k: select  1-4/Tab: filter  Enter: details  c: card  s: swap  r: refresh  q/Esc: close";
+  if (innerWidth >= 92 && visibleWidth(singleLine) <= innerWidth) {
+    return [singleLine];
+  }
+  const line1 = detailOpen
+    ? "j/k: select  J/K,[/]: scroll  1-4/Tab: filter  Enter: details"
+    : "j/k: select  1-4/Tab: filter  Enter: details";
+  const line2 = "c: card  s: swap  r: refresh  q/Esc: close";
+  return [truncateLine(line1, innerWidth), truncateLine(line2, innerWidth)];
 }
 
 /** Format the persistent footer status text in human-first terms. */
 export function formatStatusFooter(tasks: readonly TaskRow[], openCards: readonly CardRow[]): string {
-  const activeCount = tasks.filter((task) => ACTIVE_PHASES.has(task.phase)).length;
-  const queuedCount = tasks.filter((task) => task.phase === "queued").length;
+  const shapingCount = tasks.filter((task) => task.phase === "shaping").length;
+  const activeCount = tasks.filter((task) => ACTIVE_PHASES.has(task.phase) && task.phase !== "shaping").length;
+  const queuedCount = tasks.filter((task) => QUEUED_PHASES.has(task.phase)).length;
   const openCount = openCards.filter((card) => card.status === "open").length;
 
   const parts: string[] = [];
   if (openCount > 0) parts.push(`${openCount} ${openCount === 1 ? "card" : "cards"} waiting`);
+  if (shapingCount > 0) parts.push(`${shapingCount} shaping`);
   if (activeCount > 0) parts.push(`${activeCount} active`);
   if (queuedCount > 0) parts.push(`${queuedCount} queued`);
   if (parts.length === 0) return "Factory: idle";
@@ -110,19 +210,19 @@ export async function openTaskBoardOverlay(
   let statusMessage = "";
   let closed = false;
 
-  let visible = filterTasks(tasks, filter);
-  if (visible.length === 0 && options.initialState?.filter === undefined && tasks.length > 0) {
+  let visibleTree = filterTaskTree(tasks, filter);
+  if (filter === "active" && visibleTree.length === 0 && tasks.length > 0) {
     filter = "all";
-    visible = filterTasks(tasks, filter);
+    visibleTree = filterTaskTree(tasks, filter);
   }
 
   let selectedIndex = 0;
   if (options.initialState?.selectedTaskKey) {
-    const idx = visible.findIndex((task) => task.key === options.initialState!.selectedTaskKey);
+    const idx = visibleTree.findIndex((entry) => entry.task.key === options.initialState!.selectedTaskKey);
     if (idx >= 0) selectedIndex = idx;
   }
 
-  const currentTask = (): TaskRow | null => visible[selectedIndex] ?? null;
+  const currentTask = (): TaskRow | null => visibleTree[selectedIndex]?.task ?? null;
 
   const emitState = () => {
     options.onStateChange?.({
@@ -163,7 +263,8 @@ export async function openTaskBoardOverlay(
   }
 
   const action = await ctx.ui.custom<TaskBoardAction>(
-    (tui, _theme, _keybindings, done) => {
+    (tui, rawTheme, _keybindings, done) => {
+      const theme = createSafeTheme(rawTheme);
       const requestRender = () => {
         if (!closed && typeof (tui as { requestRender?: () => void }).requestRender === "function") {
           (tui as { requestRender: () => void }).requestRender();
@@ -179,8 +280,8 @@ export async function openTaskBoardOverlay(
 
       const setFilter = (next: TaskBoardFilter) => {
         filter = next;
-        visible = filterTasks(tasks, filter);
-        selectedIndex = Math.min(selectedIndex, Math.max(0, visible.length - 1));
+        visibleTree = filterTaskTree(tasks, filter);
+        selectedIndex = Math.min(selectedIndex, Math.max(0, visibleTree.length - 1));
         scrollOffset = 0;
         detailScrollOffset = 0;
         detailRequestSeq += 1;
@@ -195,8 +296,8 @@ export async function openTaskBoardOverlay(
       };
 
       const moveSelection = (delta: number) => {
-        if (visible.length === 0) return;
-        selectedIndex = (selectedIndex + delta + visible.length) % visible.length;
+        if (visibleTree.length === 0) return;
+        selectedIndex = (selectedIndex + delta + visibleTree.length) % visibleTree.length;
         detailScrollOffset = 0;
         detailRequestSeq += 1;
         detail = null;
@@ -224,8 +325,8 @@ export async function openTaskBoardOverlay(
             if (closed || seq !== refreshRequestSeq) return;
             tasks = nextTasks;
             openCards = nextCards;
-            visible = filterTasks(tasks, filter);
-            selectedIndex = Math.min(selectedIndex, Math.max(0, visible.length - 1));
+            visibleTree = filterTaskTree(tasks, filter);
+            selectedIndex = Math.min(selectedIndex, Math.max(0, visibleTree.length - 1));
             statusMessage = "";
             if (detailOpen) await loadSelectedDetail();
             requestRender();
@@ -241,119 +342,449 @@ export async function openTaskBoardOverlay(
         if (options.maxHeight !== undefined) return Math.max(8, options.maxHeight);
         const terminalRows = (tui as { terminal?: { rows?: number } }).terminal?.rows;
         if (typeof terminalRows === "number" && terminalRows > 0) {
+          if (terminalRows <= 16) return Math.min(terminalRows, Math.max(9, terminalRows - 2));
           return Math.max(8, terminalRows - 4);
         }
         return 20;
       };
 
-      const buildDetailLines = (selected: TaskRow, safeWidth: number): string[] => {
+      const buildTopBorder = (safeWidth: number, openCardCount: number): string => {
+        if (safeWidth <= 1) return theme.fg("borderAccent", "─".repeat(safeWidth));
+        if (safeWidth === 2) return theme.fg("borderAccent", "╭╮");
+        if (safeWidth <= 6) return theme.fg("borderAccent", `╭${"─".repeat(safeWidth - 2)}╮`);
+
+        const titlePlain = "Factory Board";
+        const titleWidth = visibleWidth(titlePlain);
+        const cardsPlain = `(${openCardCount} open ${openCardCount === 1 ? "card" : "cards"})`;
+        const cardsWidth = visibleWidth(cardsPlain);
+        const cardsStyled = theme.fg(openCardCount > 0 ? "warning" : "muted", cardsPlain);
+        const titleStyled = theme.bold(theme.fg("accent", titlePlain));
+
+        // ╭─ Factory Board ─── (N open cards) ─╮
+        const minWithCards = 2 + 1 + titleWidth + 1 + 1 + 1 + cardsWidth + 1 + 2;
+        if (safeWidth >= minWithCards) {
+          const fillLen = safeWidth - (2 + 1 + titleWidth + 1 + 1 + cardsWidth + 1 + 2);
+          return (
+            theme.fg("borderAccent", "╭─") +
+            ` ${titleStyled} ` +
+            theme.fg("borderAccent", "─".repeat(fillLen)) +
+            ` ${cardsStyled} ` +
+            theme.fg("borderAccent", "─╮")
+          );
+        }
+        // ╭─ <title> ─╮ (5 fixed chars for "╭─ " + " " + "╮", plus at least 1 dash)
+        const maxTitle = Math.max(1, safeWidth - 6);
+        const clippedTitle = truncateLine(titlePlain, maxTitle);
+        const fillLen = Math.max(0, safeWidth - (5 + visibleWidth(clippedTitle)));
+        return (
+          theme.fg("borderAccent", "╭─") +
+          ` ${theme.bold(theme.fg("accent", clippedTitle))} ` +
+          theme.fg("borderAccent", `${"─".repeat(fillLen)}╮`)
+        );
+      };
+
+      const buildDivider = (safeWidth: number, label?: string): string => {
+        if (safeWidth <= 1) return theme.fg("borderAccent", "─".repeat(safeWidth));
+        if (!label || safeWidth <= 6) {
+          return (
+            theme.fg("borderAccent", "├") +
+            theme.fg("borderMuted", "─".repeat(safeWidth - 2)) +
+            theme.fg("borderAccent", "┤")
+          );
+        }
+        // ├─ <label> ─┤
+        const maxLabel = Math.max(1, safeWidth - 6);
+        const clipped = truncateLine(label, maxLabel);
+        const fillLen = Math.max(0, safeWidth - (5 + visibleWidth(clipped)));
+        return (
+          theme.fg("borderAccent", "├─") +
+          ` ${theme.fg("warning", clipped)} ` +
+          theme.fg("borderMuted", "─".repeat(fillLen)) +
+          theme.fg("borderAccent", "┤")
+        );
+      };
+
+      const buildBottomBorder = (safeWidth: number): string => {
+        if (safeWidth <= 1) return theme.fg("borderAccent", "─".repeat(safeWidth));
+        return theme.fg("borderAccent", `╰${"─".repeat(safeWidth - 2)}╯`);
+      };
+
+      const buildBoxRow = (styledContent: string, safeWidth: number): string => {
+        const formatInner = (content: string, width: number): string => {
+          const fitted = truncateToWidth(content, width, "…", true);
+          return theme.enabled ? fitted : stripTerminalSequences(fitted);
+        };
+        if (safeWidth <= 2) return formatInner(styledContent, safeWidth);
+        if (safeWidth <= 4) {
+          const inner = safeWidth - 2;
+          return (
+            theme.fg("borderAccent", "│") +
+            formatInner(styledContent, inner) +
+            theme.fg("borderAccent", "│")
+          );
+        }
+        const innerWidth = safeWidth - 4;
+        return (
+          theme.fg("borderAccent", "│") +
+          ` ${formatInner(styledContent, innerWidth)} ` +
+          theme.fg("borderAccent", "│")
+        );
+      };
+
+      const buildDetailLines = (selected: TaskRow, safeWidth: number, innerWidth: number): string[] => {
         const lines: string[] = [];
-        lines.push("─".repeat(Math.min(safeWidth, 80)));
-        lines.push(truncateLine(`Task ${selected.key}: ${selected.title}`, safeWidth));
+        lines.push(buildDivider(safeWidth));
+        const pausedTag = selected.paused === 1 ? " [PAUSED]" : "";
+        const headerPlain = truncateLine(`Task ${selected.key}: ${selected.title}${pausedTag}`, innerWidth);
+        lines.push(buildBoxRow(theme.bold(theme.fg("accent", headerPlain)), safeWidth));
         if (detail !== null && detail.task.key === selected.key) {
-          lines.push(truncateLine(`Stage ${detail.task.stage_index + 1}/${detail.pipeline.stages.length}: ${detail.stage.label} (round ${detail.task.round})`, safeWidth));
+          const pipelineLabel = detail.task.pipeline_id ?? detail.pipeline.id ?? "inline";
+          lines.push(
+            buildBoxRow(
+              truncateLine(
+                `Stage ${detail.task.stage_index + 1}/${detail.pipeline.stages.length}: ${detail.stage.label} (round ${detail.task.round}) · pipeline: ${pipelineLabel}`,
+                innerWidth,
+              ),
+              safeWidth,
+            ),
+          );
+          if (detail.task.priority !== 0) {
+            lines.push(
+              buildBoxRow(
+                truncateLine(
+                  `Priority: ${detail.task.priority > 0 ? `+${detail.task.priority}` : detail.task.priority}`,
+                  innerWidth,
+                ),
+                safeWidth,
+              ),
+            );
+          }
+          if (detail.task.parent_key !== null) {
+            lines.push(buildBoxRow(truncateLine(`Parent goal: ${detail.task.parent_key}`, innerWidth), safeWidth));
+          }
+          const deps = JSON.parse(detail.task.depends_on_json || "[]") as string[];
+          if (deps.length > 0) {
+            lines.push(buildBoxRow(truncateLine(`Depends on: ${deps.join(", ")}`, innerWidth), safeWidth));
+          }
+          if (detail.task.request !== null) {
+            lines.push(
+              buildBoxRow(
+                truncateLine(`Request: ${detail.task.request.split(/\r?\n/)[0] ?? ""}`, innerWidth),
+                safeWidth,
+              ),
+            );
+          }
           if (detail.task.branch) {
-            lines.push(truncateLine(`Branch: ${detail.task.branch}`, safeWidth));
+            lines.push(buildBoxRow(truncateLine(`Branch: ${detail.task.branch}`, innerWidth), safeWidth));
+          }
+          if (detail.children.length > 0) {
+            const doneCount = detail.children.filter((c) => c.phase === "done").length;
+            lines.push(
+              buildBoxRow(
+                theme.fg("muted", truncateLine(`Goal children (${doneCount}/${detail.children.length} done):`, innerWidth)),
+                safeWidth,
+              ),
+            );
+            for (const child of detail.children) {
+              const childPipe = child.pipeline_id ? ` · ${child.pipeline_id}` : "";
+              const childPaused = child.paused === 1 ? " · paused" : "";
+              lines.push(
+                buildBoxRow(
+                  truncateLine(`  └─ ${child.key} [${child.phase}${childPaused}] ${child.title}${childPipe}`, innerWidth),
+                  safeWidth,
+                ),
+              );
+            }
           }
           const taskOpenCards = detail.cards.filter((card) => card.status === "open");
           if (taskOpenCards.length > 0) {
-            lines.push("Open cards:");
+            lines.push(buildBoxRow(theme.fg("warning", "Open cards:"), safeWidth));
             for (const card of taskOpenCards) {
-              lines.push(truncateLine(`  • ${card.id}: ${card.question}`, safeWidth));
+              const holder = cardHolderLabel(card);
+              lines.push(
+                buildBoxRow(
+                  truncateLine(`  • ${card.id} [holder: ${holder}]: ${card.question}`, innerWidth),
+                  safeWidth,
+                ),
+              );
+              if (card.hand_up_reason) {
+                lines.push(
+                  buildBoxRow(
+                    theme.fg("warning", truncateLine(`    Escalated: ${card.hand_up_reason}`, innerWidth)),
+                    safeWidth,
+                  ),
+                );
+              }
             }
           }
           if (detail.runs.length > 0) {
-            lines.push("Gate runs:");
+            lines.push(buildBoxRow(theme.fg("muted", "Gate runs:"), safeWidth));
             for (const run of detail.runs.slice(-3)) {
-              lines.push(truncateLine(`  • Round ${run.round} (${run.commit_sha.slice(0, 8)}): ${run.status}`, safeWidth));
+              const runLine = truncateLine(`  • Round ${run.round} (${run.commit_sha.slice(0, 8)}): ${run.status}`, innerWidth);
+              const runStyled =
+                run.status === "failed"
+                  ? theme.fg("error", runLine)
+                  : run.status === "passed"
+                    ? theme.fg("success", runLine)
+                    : runLine;
+              lines.push(buildBoxRow(runStyled, safeWidth));
             }
           }
         } else {
-          lines.push(truncateLine(`Phase: ${selected.phase} (round ${selected.round})`, safeWidth));
+          const pipePart = selected.pipeline_id ? `  Pipeline: ${selected.pipeline_id}` : "";
+          lines.push(
+            buildBoxRow(
+              truncateLine(`Phase: ${selected.phase} (round ${selected.round})${pipePart}`, innerWidth),
+              safeWidth,
+            ),
+          );
         }
         const events = dataSource.recentEvents(selected.key).slice(-3);
         if (events.length > 0) {
-          lines.push("Recent events:");
+          lines.push(buildBoxRow(theme.fg("muted", "Recent events:"), safeWidth));
           for (const ev of events) {
-            lines.push(truncateLine(`  • [${ev.kind}] ${ev.body}`, safeWidth));
+            lines.push(buildBoxRow(truncateLine(`  • [${ev.kind}] ${ev.body}`, innerWidth), safeWidth));
           }
         }
         return lines;
       };
 
+      const renderTaskRows = (
+        task: TaskRow,
+        depth: number,
+        isSelected: boolean,
+        children: readonly TaskRow[],
+        taskCards: number,
+        innerWidth: number,
+      ): string[] => {
+        const markerPlain = isSelected ? ">" : " ";
+        const indentPlain = depth > 0 ? `${"  ".repeat(depth)}└─ ` : "";
+        const phasePlain = `[${task.phase}]`;
+
+        interface BadgeItem {
+          text: string;
+          style: (text: string) => string;
+        }
+
+        const allBadges: BadgeItem[] = [];
+        if (task.paused === 1) {
+          allBadges.push({ text: "paused", style: (t) => theme.fg("warning", t) });
+        }
+        if (task.pipeline_id) {
+          allBadges.push({ text: task.pipeline_id, style: (t) => theme.fg("muted", t) });
+        }
+        if (task.priority !== 0) {
+          const prioText = `p${task.priority > 0 ? `+${task.priority}` : task.priority}`;
+          allBadges.push({ text: prioText, style: (t) => theme.fg("muted", t) });
+        }
+        if (children.length > 0) {
+          const doneChildren = children.filter((c) => c.phase === "done").length;
+          const goalText = `goal ${doneChildren}/${children.length} done`;
+          const goalColor: ThemeColor = doneChildren === children.length ? "success" : "muted";
+          allBadges.push({ text: goalText, style: (t) => theme.fg(goalColor, t) });
+        }
+        if (taskCards > 0) {
+          const cardText = `${taskCards} card${taskCards === 1 ? "" : "s"}`;
+          allBadges.push({ text: cardText, style: (t) => theme.bold(theme.fg("warning", t)) });
+        }
+
+        const measureInlineBadges = (items: readonly BadgeItem[]): number =>
+          items.length === 0 ? 0 : items.reduce((sum, item) => sum + 3 + visibleWidth(item.text), 0);
+
+        const markerStyled = isSelected ? theme.bold(theme.fg("accent", ">")) : " ";
+        const indentStyled = indentPlain.length > 0 ? theme.fg("dim", indentPlain) : "";
+        const keyStyled = isSelected ? theme.bold(theme.fg("accent", task.key)) : task.key;
+        const phaseStyled = theme.fg(phaseThemeColor(task.phase), phasePlain);
+        const sepStyled = theme.fg("dim", " · ");
+
+        const prefixPlain = `${markerPlain} ${indentPlain}${task.key} ${phasePlain} `;
+        const prefixWidth = visibleWidth(prefixPlain);
+        const prefixStyled = `${markerStyled} ${indentStyled}${keyStyled} ${phaseStyled} `;
+
+        const renderInlineBadges = (items: readonly BadgeItem[]): string =>
+          items.length === 0 ? "" : `${sepStyled}${items.map((b) => b.style(b.text)).join(sepStyled)}`;
+
+        const fullBadgeWidth = measureInlineBadges(allBadges);
+        const minTitleWidth = Math.min(visibleWidth(task.title), 4);
+        const availableForTitle = innerWidth - prefixWidth - fullBadgeWidth;
+
+        // Fast path: full badges and title (possibly truncated) fit on one row.
+        if (allBadges.length === 0 || availableForTitle >= minTitleWidth) {
+          const clippedTitle =
+            availableForTitle >= 1 ? truncateLine(task.title, availableForTitle) : "";
+          const titleStyled = isSelected ? theme.bold(clippedTitle) : clippedTitle;
+          return [`${prefixStyled}${titleStyled}${renderInlineBadges(allBadges)}`];
+        }
+
+        // Continuation path: preserve every badge in full (never truncate pipeline_id or badges) on indented
+        // continuation row(s) below the title row, truncating only task.title.
+        const titleBudget = Math.max(0, innerWidth - prefixWidth);
+        const clippedTitle = titleBudget >= 1 ? truncateLine(task.title, titleBudget) : "";
+        const titleStyled = isSelected ? theme.bold(clippedTitle) : clippedTitle;
+        const primaryRow = `${prefixStyled}${titleStyled}`;
+
+        const contIndent = " ".repeat(Math.min(4 + depth * 2, Math.max(0, innerWidth - 1)));
+        const contIndentWidth = visibleWidth(contIndent);
+        const badgeRows: string[] = [];
+        let currentBadges: BadgeItem[] = [];
+        let currentWidth = contIndentWidth;
+
+        for (const badge of allBadges) {
+          const badgeWidth = visibleWidth(badge.text);
+          const sepWidth = currentBadges.length > 0 ? 3 : 0;
+          if (currentBadges.length > 0 && currentWidth + sepWidth + badgeWidth > innerWidth) {
+            badgeRows.push(`${contIndent}${currentBadges.map((b) => b.style(b.text)).join(sepStyled)}`);
+            currentBadges = [badge];
+            currentWidth = contIndentWidth + badgeWidth;
+          } else {
+            currentBadges.push(badge);
+            currentWidth += sepWidth + badgeWidth;
+          }
+        }
+        if (currentBadges.length > 0) {
+          badgeRows.push(`${contIndent}${currentBadges.map((b) => b.style(b.text)).join(sepStyled)}`);
+        }
+        return [primaryRow, ...badgeRows];
+      };
+
       return {
         render(width: number): string[] {
-          const safeWidth = Math.max(20, width);
+          const safeWidth = Math.max(1, Math.floor(width));
+          const innerWidth = safeWidth >= 5 ? safeWidth - 4 : Math.max(1, safeWidth - 2);
           const viewportHeight = resolveViewportHeight();
           const lines: string[] = [];
-          const tabs = FILTER_ORDER.map((tab) => (tab === filter ? `[${tab.toUpperCase()}]` : tab)).join("  ");
-          lines.push(truncateLine(`Factory Board  ${tabs}  (${openCards.length} open ${openCards.length === 1 ? "card" : "cards"})`, safeWidth));
-          lines.push("─".repeat(Math.min(safeWidth, 80)));
 
+          lines.push(buildTopBorder(safeWidth, openCards.length));
+          const tabs = FILTER_ORDER.map((tab) =>
+            tab === filter ? theme.bold(theme.fg("accent", `[${tab.toUpperCase()}]`)) : theme.fg("muted", tab),
+          ).join("  ");
+          lines.push(buildBoxRow(tabs, safeWidth));
+          lines.push(buildDivider(safeWidth));
+
+          const helpLines = buildHelpLines(detailOpen, innerWidth).map((helpLine) =>
+            buildBoxRow(theme.fg("muted", helpLine), safeWidth),
+          );
+          const baseFooterCount = 1 + helpLines.length + 1; // divider + helpLines + bottomBorder
           const footerLines: string[] = [];
           if (statusMessage !== "") {
-            footerLines.push(truncateLine(statusMessage, safeWidth));
+            // Reserve at least 1 row for the selected task: use a dedicated status row when it fits,
+            // otherwise embed the status message inside the footer divider so task rows are never starved.
+            if (lines.length + baseFooterCount + 1 + 1 <= viewportHeight) {
+              footerLines.push(buildBoxRow(theme.fg("warning", truncateLine(statusMessage, innerWidth)), safeWidth));
+              footerLines.push(buildDivider(safeWidth));
+            } else {
+              footerLines.push(buildDivider(safeWidth, statusMessage));
+            }
+          } else {
+            footerLines.push(buildDivider(safeWidth));
           }
-          footerLines.push("─".repeat(Math.min(safeWidth, 80)));
-          footerLines.push(
-            truncateLine(
-              detailOpen
-                ? "j/k: select  J/K or [/]: scroll details  1-4/Tab: filter  Enter: details  c: card  s: swap  q: close"
-                : "j/k: select  1-4/Tab: filter  Enter: details  c: answer card  s: swap model  r: refresh  q: close",
-              safeWidth,
-            ),
-          );
+          footerLines.push(...helpLines);
+          footerLines.push(buildBottomBorder(safeWidth));
 
+          const remaining = Math.max(0, viewportHeight - lines.length - footerLines.length);
           const selected = currentTask();
           let detailLines: string[] = [];
           maxDetailScroll = 0;
-          if (detailOpen && selected !== null) {
-            const rawDetail = buildDetailLines(selected, safeWidth);
-            const maxDetailBudget = Math.max(4, Math.floor((viewportHeight - lines.length - footerLines.length) / 2));
+          if (detailOpen && selected !== null && remaining >= 2) {
+            const rawDetail = buildDetailLines(selected, safeWidth, innerWidth);
+            const listNeeded = Math.max(1, visibleTree.length);
+            const reservedList = Math.min(listNeeded, Math.max(1, Math.floor(remaining / 2)));
+            const maxDetailBudget = Math.min(Math.max(3, remaining - reservedList), remaining - 1);
             if (rawDetail.length > maxDetailBudget) {
-              const divider = rawDetail[0]!;
-              const body = rawDetail.slice(1);
-              const bodyWindow = Math.max(1, maxDetailBudget - 2);
-              maxDetailScroll = Math.max(0, body.length - bodyWindow);
-              if (detailScrollOffset > maxDetailScroll) detailScrollOffset = maxDetailScroll;
-              const end = Math.min(body.length, detailScrollOffset + bodyWindow);
-              detailLines = [
-                divider,
-                ...body.slice(detailScrollOffset, end),
-                truncateLine(`Details ${detailScrollOffset + 1}–${end} of ${body.length} (J/K or [/]: scroll)`, safeWidth),
-              ];
+              if (maxDetailBudget >= 3) {
+                const divider = rawDetail[0]!;
+                const body = rawDetail.slice(1);
+                const bodyWindow = maxDetailBudget - 2;
+                maxDetailScroll = Math.max(0, body.length - bodyWindow);
+                if (detailScrollOffset > maxDetailScroll) detailScrollOffset = maxDetailScroll;
+                const end = Math.min(body.length, detailScrollOffset + bodyWindow);
+                detailLines = [
+                  divider,
+                  ...body.slice(detailScrollOffset, end),
+                  buildBoxRow(
+                    theme.fg(
+                      "muted",
+                      truncateLine(`Details ${detailScrollOffset + 1}–${end} of ${body.length} (J/K or [/]: scroll)`, innerWidth),
+                    ),
+                    safeWidth,
+                  ),
+                ];
+              } else {
+                detailScrollOffset = 0;
+                detailLines = rawDetail.slice(0, maxDetailBudget);
+              }
             } else {
               detailScrollOffset = 0;
               detailLines = rawDetail;
             }
           }
 
-          const availableForList = Math.max(1, viewportHeight - lines.length - detailLines.length - footerLines.length);
+          const availableForList = Math.max(0, remaining - detailLines.length);
 
-          if (visible.length === 0) {
-            lines.push(truncateLine(`No ${filter} tasks.`, safeWidth));
-          } else {
-            const needsScrollIndicator = visible.length > availableForList;
-            const listWindowSize = needsScrollIndicator ? Math.max(1, availableForList - 1) : availableForList;
+          if (availableForList > 0) {
+            if (visibleTree.length === 0) {
+              lines.push(buildBoxRow(theme.fg("muted", truncateLine(`No ${filter} tasks.`, innerWidth)), safeWidth));
+            } else {
+              const childrenByParent = new Map<string, TaskRow[]>();
+              for (const t of tasks) {
+                if (t.parent_key !== null) {
+                  const bucket = childrenByParent.get(t.parent_key) ?? [];
+                  bucket.push(t);
+                  childrenByParent.set(t.parent_key, bucket);
+                }
+              }
 
-            if (selectedIndex < scrollOffset) {
-              scrollOffset = selectedIndex;
-            } else if (selectedIndex >= scrollOffset + listWindowSize) {
-              scrollOffset = selectedIndex - listWindowSize + 1;
-            }
-            const maxOffset = Math.max(0, visible.length - listWindowSize);
-            if (scrollOffset > maxOffset) scrollOffset = maxOffset;
+              const renderedEntries = visibleTree.map(({ task, depth }, idx) => {
+                const taskCards = openCards.filter((card) => card.task_key === task.key).length;
+                const children = childrenByParent.get(task.key) ?? [];
+                return renderTaskRows(task, depth, idx === selectedIndex, children, taskCards, innerWidth);
+              });
+              const totalTaskRows = renderedEntries.reduce((sum, rows) => sum + rows.length, 0);
+              const needsScrollIndicator = availableForList >= 2 && totalTaskRows > availableForList;
+              const rowBudget = needsScrollIndicator ? availableForList - 1 : availableForList;
 
-            const windowEnd = Math.min(visible.length, scrollOffset + listWindowSize);
-            for (let i = scrollOffset; i < windowEnd; i += 1) {
-              const task = visible[i]!;
-              const marker = i === selectedIndex ? ">" : " ";
-              const taskCards = openCards.filter((card) => card.task_key === task.key).length;
-              const cardBadge = taskCards > 0 ? ` · ${taskCards} card${taskCards === 1 ? "" : "s"}` : "";
-              lines.push(truncateLine(`${marker} ${task.key} [${task.phase}] ${task.title}${cardBadge}`, safeWidth));
-            }
-            if (needsScrollIndicator) {
-              lines.push(truncateLine(`Showing ${scrollOffset + 1}–${windowEnd} of ${visible.length} tasks`, safeWidth));
+              if (selectedIndex < scrollOffset) {
+                scrollOffset = selectedIndex;
+              }
+              // Advance scrollOffset until the selected task fits inside rowBudget.
+              const rowsBetween = (start: number, endInclusive: number): number => {
+                let sum = 0;
+                for (let idx = start; idx <= endInclusive; idx += 1) {
+                  sum += renderedEntries[idx]!.length;
+                }
+                return sum;
+              };
+              while (scrollOffset < selectedIndex && rowsBetween(scrollOffset, selectedIndex) > rowBudget) {
+                scrollOffset += 1;
+              }
+              if (scrollOffset >= visibleTree.length) {
+                scrollOffset = Math.max(0, visibleTree.length - 1);
+              }
+
+              let emittedRows = 0;
+              let windowEnd = scrollOffset;
+              for (let i = scrollOffset; i < visibleTree.length; i += 1) {
+                const entryRows = renderedEntries[i]!;
+                if (emittedRows > 0 && emittedRows + entryRows.length > rowBudget) break;
+                const sliceCount = Math.min(entryRows.length, rowBudget - emittedRows);
+                for (let r = 0; r < sliceCount; r += 1) {
+                  lines.push(buildBoxRow(entryRows[r]!, safeWidth));
+                }
+                emittedRows += sliceCount;
+                windowEnd = i + 1;
+                if (emittedRows >= rowBudget) break;
+              }
+              if (needsScrollIndicator) {
+                lines.push(
+                  buildBoxRow(
+                    theme.fg(
+                      "muted",
+                      truncateLine(`Showing ${scrollOffset + 1}–${windowEnd} of ${visibleTree.length} tasks`, innerWidth),
+                    ),
+                    safeWidth,
+                  ),
+                );
+              }
             }
           }
 
@@ -442,6 +873,7 @@ export async function openTaskBoardOverlay(
     },
     {
       overlay: true,
+      overlayOptions: { width: "100%" },
       blocked: { kind: "question", message: "Factory task board" },
     },
   );
@@ -483,7 +915,11 @@ export async function openCardAnswerModal(
   } else if (openCards.length === 1) {
     selectedCard = openCards[0]!;
   } else {
-    const labels = openCards.map((card) => `${card.task_key}: ${card.question} [${card.id}]`);
+    const labels = openCards.map((card) => {
+      const holder = cardHolderLabel(card);
+      const esc = card.hand_up_reason ? ` · escalated: ${card.hand_up_reason}` : "";
+      return `${card.task_key} [${holder}${esc}]: ${card.question} [${card.id}]`;
+    });
     const picked = await ctx.ui.select("Select an open Factory card to answer", labels);
     if (picked === undefined) return null;
     const index = labels.indexOf(picked);

@@ -65,6 +65,30 @@ describe("MIGRATIONS", () => {
     expect(MIGRATIONS[50]).toBe("ALTER TABLE tasks ADD COLUMN parent_key TEXT REFERENCES tasks(key)");
     expect(MIGRATIONS[51]).toBe("CREATE INDEX tasks_parent ON tasks(parent_key)");
     expect(MIGRATIONS[52]).toBe("ALTER TABLE tasks ADD COLUMN slot_waiting INTEGER NOT NULL DEFAULT 0");
+    expect(MIGRATIONS[53]).toMatch(/^CREATE TABLE thread_watches_v2 \(/);
+    expect(MIGRATIONS[54]).toMatch(/^INSERT INTO thread_watches_v2/);
+    expect(MIGRATIONS[55]).toBe("DROP TABLE thread_watches");
+    expect(MIGRATIONS[56]).toBe("ALTER TABLE thread_watches_v2 RENAME TO thread_watches");
+    expect(MIGRATIONS[57]).toBe("CREATE INDEX thread_watches_thread ON thread_watches(thread_id)");
+    expect(MIGRATIONS[58]).toBe("ALTER TABLE slices ADD COLUMN scope_json TEXT NOT NULL DEFAULT '[]'");
+    expect(MIGRATIONS[59]).toBe("ALTER TABLE slices ADD COLUMN labels_json TEXT NOT NULL DEFAULT '[]'");
+    expect(MIGRATIONS[60]).toBe("ALTER TABLE tasks ADD COLUMN slice_id INTEGER REFERENCES slices(id)");
+    expect(MIGRATIONS[61]).toMatch(/^ALTER TABLE cards ADD COLUMN holder_kind TEXT NOT NULL DEFAULT 'human'/);
+    expect(MIGRATIONS[62]).toBe("ALTER TABLE cards ADD COLUMN holder_thread_id TEXT");
+    expect(MIGRATIONS[63]).toBe("ALTER TABLE cards ADD COLUMN hand_up_reason TEXT");
+    expect(MIGRATIONS[64]).toBe("ALTER TABLE cards ADD COLUMN stop_card INTEGER NOT NULL DEFAULT 0");
+    expect(MIGRATIONS[65]).toBe("ALTER TABLE cards ADD COLUMN escalation_json TEXT NOT NULL DEFAULT '[]'");
+    expect(MIGRATIONS[66]).toBe("ALTER TABLE cards ADD COLUMN person_only INTEGER NOT NULL DEFAULT 0");
+    expect(MIGRATIONS[67]).toMatch(/^CREATE TABLE thread_deliveries \(/);
+    expect(MIGRATIONS[68]).toBe("CREATE INDEX thread_deliveries_pending ON thread_deliveries(status, id)");
+    expect(MIGRATIONS[69]).toBe("ALTER TABLE thread_watches ADD COLUMN interactive_cursor INTEGER NOT NULL DEFAULT 0");
+    expect(MIGRATIONS[70]).toBe("ALTER TABLE effects ADD COLUMN card_id TEXT REFERENCES cards(id)");
+    expect(MIGRATIONS[71]).toMatch(/^CREATE TABLE tasks_v2 \(/);
+    expect(MIGRATIONS[72]).toMatch(/^CREATE TABLE task_threads_v2 \(/);
+    expect(MIGRATIONS[73]).toMatch(/^CREATE TABLE effects_v2 \(/);
+    expect(MIGRATIONS[74]).toMatch(/^CREATE TABLE task_amendments \(/);
+    expect(MIGRATIONS[75]).toMatch(/^CREATE TABLE task_rework_links \(/);
+    expect(MIGRATIONS[76]).toBe("ALTER TABLE gate_runs ADD COLUMN submitter_model_json TEXT");
   });
 
   it("applies the rest to a database that has the first ones, and is idempotent", () => {
@@ -109,6 +133,21 @@ describe("the task lifecycle in the database", () => {
     store.updateTask("P-1", { phase: "gating" });
     store.updateTask("P-1", { phase: "done" });
     expect(store.task("P-1")!.phase).toBe("done");
+  });
+
+  it("allows drafting and shaping transitions and refuses illegal jumps", () => {
+    const store = setup();
+    store.insertTask({ key: "P-2", projectId: "p", seq: 2, title: "draft", brief: "b", proofsJson: "[]", pipelineJson: "{}", phase: "drafting" });
+    expect(() => store.updateTask("P-2", { phase: "building" })).toThrow(/illegal task phase transition/);
+    store.updateTask("P-2", { phase: "queued" });
+    expect(store.task("P-2")!.phase).toBe("queued");
+
+    store.insertTask({ key: "P-3", projectId: "p", seq: 3, title: "ticket", brief: "b", proofsJson: "[]", pipelineJson: "{}", phase: "shaping", request: "Fix bug" });
+    expect(() => store.updateTask("P-3", { phase: "done" })).toThrow(/illegal task phase transition/);
+    store.updateTask("P-3", { phase: "gating" });
+    store.updateTask("P-3", { phase: "shaping" });
+    store.updateTask("P-3", { phase: "queued" });
+    expect(store.task("P-3")!.phase).toBe("queued");
   });
 
   it("refuses any other transition, and a phase it does not know", () => {

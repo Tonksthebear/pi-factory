@@ -57,14 +57,17 @@ export interface ProtectedPathHit {
   glob: string;
 }
 
-/** Return every changed path that matches any protected-path glob. */
+/** Return every changed path that matches any protected-path glob (including trailing-slash directory prefixes). */
 export function matchedProtectedPaths(changedPaths: readonly string[], protectedPaths: readonly string[]): ProtectedPathHit[] {
   const hits: ProtectedPathHit[] = [];
   for (const filePath of changedPaths) {
     const cleanPath = normalizeGlob(filePath);
     for (const rawGlob of protectedPaths) {
-      const cleanGlob = normalizeGlob(rawGlob);
-      if (posix.matchesGlob(cleanPath, cleanGlob)) {
+      const trimmed = rawGlob.trim();
+      if (trimmed === "") continue;
+      const cleanGlob = normalizeGlob(trimmed);
+      const isDirPrefix = trimmed.endsWith("/") && (cleanPath === cleanGlob || cleanPath.startsWith(`${cleanGlob}/`));
+      if (isDirPrefix || posix.matchesGlob(cleanPath, cleanGlob)) {
         hits.push({ path: filePath, glob: rawGlob });
         break;
       }

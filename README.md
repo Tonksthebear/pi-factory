@@ -75,7 +75,7 @@ The extension hooks `pi.on("tool_call", ...)` to block unsafe actions before a t
 
 - **Vouched identity for thread sessions**: `worker`, `reviewer`, and `delegate` sessions require a valid `PI_FACTORY_TOKEN` matching their configured role via the daemon (`whoami`) and never fall back to the local human credential (`factoryd.token`). If daemon recovery rotates a delegate's credential, restart the Pi session with the fresh `PI_FACTORY_TOKEN`.
 - **Read-only reviewers (`PI_FACTORY_ROLE=reviewer`)**: Blocks `write`, `edit`, and all `factory_*` tools except `factory_get_task` and `factory_review`. Wraps `bash` execution in the OS kernel read-only sandbox (`sandbox-exec` with `(deny file-write*)`), failing closed when an OS sandbox is unavailable.
-- **Protected directories and paths**: Resolves symlinks on targets and parent directories before checking `PI_FACTORY_DATA_DIR` and `PI_FACTORY_PROTECTED_PATHS`, and enforces the same policy on `bash` subprocesses via the OS kernel sandbox (failing closed when unavailable).
+- **Protected directories and paths**: Resolves symlinks on targets and parent directories before checking `PI_FACTORY_DATA_DIR`, `PI_FACTORY_PROTECTED_PATHS`, and project/task `protected-paths` configured via `/factory protected-paths`, and enforces the same policy on `bash` subprocesses via the OS kernel sandbox (failing closed when unavailable).
 - **Self-judging and gate-loosening blocks (`PI_FACTORY_ROLE=worker`)**: Uses the vouched thread's owned tasks and projects to block `factory_review`, `factory_decide` on own-task cards, `factory_cancel` on own tasks, `factory_set_check` on own projects, and `factory_set_pipeline` changes that loosen an owned task's gate (using the same `loosens()` check as `Engine.setPipeline`).
 
 ## `/factory` commands
@@ -84,11 +84,28 @@ Every command below is generated from `src/operations/index.ts`. Run `/factory h
 
 ### Registry commands
 
-- `/factory create-task <project> <title> [--brief <value>] [--proof <value>] [--pipeline <value>] [--pipeline-id <value>] [--parent-key <value>] [--scope <value>] [--exclusive <value>]` — Create a task in a project; it starts when a slot is free.
+- `/factory create-task <project> <title> [--brief <value>] [--proof <value>] [--pipeline <value>] [--pipeline-id <value>] [--parent-key <value>] [--orchestrator <value>] [--scope <value>] [--labels <value>] [--exclusive <value>] [--depends-on <value>] [--priority <value>] [--start <value>]` — Create a task in a project; it starts when a slot is free.
+- `/factory create-ticket <project> <request> [--unblocks <value>] [--regresses <value>] [--labels <value>] [--review <value>]` — Create a free-text ticket in shaping phase and spawn its shaping orchestrator.
+- `/factory start-task <key>` — Start a drafting task so it enters the queue.
+- `/factory amend <key> [--brief <value>] [--proof <value>]` — Update a task's brief or acceptance criteria without resetting unrelated state.
+- `/factory pause <key>` — Pause an open task or goal without cancelling it.
+- `/factory resume <key>` — Resume a paused task or goal.
+- `/factory priority <key> <priority>` — Set an open task's scheduling priority (higher starts first).
+- `/factory shaping-agents <project> <role> [--provider <value>] [--model <value>] [--reasoning <value>] [--permission <value>] [--clear <value>]` — Show, set, or clear a project's ticket shaping orchestrator and reviewer agents.
 - `/factory list-tasks [--project <value>] [--phase <value>]` — List tasks, optionally of one project or phase.
 - `/factory get-task <key>` — Show a task: its stage, gate runs, cards and threads.
 - `/factory cards [--task <value>] [--status <value>]` — List cards, optionally of one task.
-- `/factory decide <card> <option> [--note <value>]` — Answer a card with one of its options.
+- `/factory decide <card> <option> [--note <value>] [--hand-up <value>] [--ask-person <value>]` — Answer a card with an option, hand it up to the next holder, or ask the person from a stop card.
+- `/factory steer <key> <text>` — Send guidance to a task's active worker without resetting task or gate state.
+- `/factory message <key> <text>` — Send a message to a task or goal's orchestrator thread without resetting task state.
+- `/factory tell <thread> <text>` — Send a direct attributed message to another thread in the same Factory daemon.
+- `/factory watch <task> [--project <value>] [--pipeline <value>] [--kinds <value>] [--mode <value>] [--until <value>] [--thread <value>]` — Subscribe a thread to task, project, or pipeline Factory events.
+- `/factory unwatch <id> [--task <value>] [--thread <value>]` — Remove one watch by id, or matching watches for a task or thread.
+- `/factory watches [--thread <value>]` — List persisted event watches, all or for one thread.
+- `/factory events [--since <value>] [--task <value>] [--project <value>] [--limit <value>]` — Read Factory events since a cursor, oldest first.
+- `/factory delegate <project> <thread>` — Show, set, or clear a project's delegate thread (`"none"` clears).
+- `/factory lead <key> <thread>` — Show, set, or clear a task or goal's lead thread (`"none"` clears).
+- `/factory slice <project> <action> <name> <lead> [--scope <value>] [--labels <value>]` — List a project's standing slices, create one, or hand one over to another lead.
 - `/factory cancel <key>` — Cancel a task; its worktree stays.
 - `/factory set-pipeline <key> [--pipeline <value>]` — Replace a task's pipeline while it is queued or building.
 - `/factory set-check <project> <name> [--command <value>]` — Set or remove a project check command.
@@ -134,13 +151,32 @@ The single operations registry generates all `factory_*` agent tools. Role rules
 | Tool | Roles | Purpose |
 | --- | --- | --- |
 | `factory_create_task` | `any` | Create a Factory task. |
+| `factory_create_ticket` | `any` | Create a free-text ticket in shaping phase and spawn its shaping orchestrator. |
+| `factory_shape_task` | `orchestrator` | Finalize a shaping ticket into a single structured task. |
+| `factory_propose_tasks` | `orchestrator` | Decompose a shaping ticket into a multi-task goal with child tasks. |
+| `factory_start_task` | `any` | Start a drafting task so it enters the queue. |
+| `factory_amend` | `any` | Update a task's brief or acceptance criteria without resetting unrelated state. |
+| `factory_pause` | `any` | Pause an open task or goal without cancelling it. |
+| `factory_resume` | `any` | Resume a paused task or goal. |
+| `factory_priority` | `any` | Set an open task's scheduling priority (higher starts first). |
+| `factory_shaping_agents` | `any` | Show, set, or clear a project's shaping orchestrator and reviewer agents. |
 | `factory_list_tasks` | `any` | List Factory tasks with their phase. |
 | `factory_get_task` | `any`, `reviewer` | Inspect a task, its gate runs, cards, and threads. |
 | `factory_submit` | `worker` | Submit stage work and criterion evidence to the gate. |
-| `factory_ask` | `worker` | Open a decision card with 2 to 4 options. |
+| `factory_ask` | `worker`, `orchestrator` | Open a decision card with 2 to 4 options. |
 | `factory_review` | `reviewer` | Record a `pass` or `fail` independent review. |
 | `factory_cards` | `any` | List decision cards. |
-| `factory_decide` | `any` | Answer a decision card. |
+| `factory_decide` | `any` | Answer a decision card, escalate with `handUp`, or open a human card from a stop card with `askPerson`. |
+| `factory_steer` | `any` | Send durable guidance to a task's active worker without resetting task or gate state. |
+| `factory_message` | `any` | Send a durable message to a task or goal's orchestrator thread. |
+| `factory_tell` | `any` | Send a direct attributed message to another thread in the same daemon. |
+| `factory_watch` | `any` | Subscribe a thread to task, project, or pipeline Factory events. |
+| `factory_unwatch` | `any` | Remove persisted watch subscriptions by ID, task, or thread. |
+| `factory_watches` | `any` | List persisted event watch subscriptions. |
+| `factory_events` | `any` | Read Factory events since a cursor, oldest first. |
+| `factory_delegate` | `any` | Show, set, or clear a project's delegate thread. |
+| `factory_lead` | `any` | Show, set, or clear a task or goal's lead thread. |
+| `factory_slice` | `any` | List, create, or hand over standing project slices with lead threads. |
 | `factory_cancel` | `any` | Cancel a task that has not merged. |
 | `factory_set_pipeline` | `any` | Replace a task's pipeline while queued or building. |
 | `factory_set_check` | `any` | Set or remove a project check command. |
@@ -159,6 +195,34 @@ The single operations registry generates all `factory_*` agent tools. Role rules
 | `factory_shared_paths` | `any` | Show, replace, or clear a project's shared path globs. |
 | `factory_overlap_policy` | `any` | Show or set a project's overlap policy (`run` or `wait`). |
 | `factory_providers` | `any` | List available model providers and models. |
+
+## Tickets, multi-task goals, and lifecycle controls
+
+Use `/factory create-ticket` when you have a free-text request instead of a full brief and acceptance criteria. The Factory places the ticket in `shaping` and spawns a shaping orchestrator thread configured by `/factory shaping-agents`.
+
+```text
+/factory shaping-agents myproj orchestrator --provider anthropic --model claude-sonnet-4-6
+/factory shaping-agents myproj reviewer --provider openai --model gpt-5.2
+/factory create-ticket myproj "Add rate limiting to the login endpoint and document the headers" --review true
+```
+
+The shaping orchestrator inspects the repository, asks clarifying questions with `factory_ask` when needed, and finalizes the ticket:
+
+- Call `factory_shape_task` to produce one structured task (title, brief, acceptance criteria, optional scope, dependencies, priority, or pipeline).
+- Call `factory_propose_tasks` to produce a `plan-verify` multi-task goal with child tasks and `dependsOn` links.
+
+When `--review true` is set, a cross-family plan reviewer checks the shaped output before the Factory queues the task or creates the goal children. For a `plan-verify` goal, child tasks unlock automatically as their dependencies reach `done`. After every child reaches `done`, the Factory wakes the goal's verifier on a fresh checkout that includes the merged child commits. Cancelling a goal cancels all unfinished child tasks atomically.
+
+Control task lifecycles with `/factory start-task`, `/factory amend`, `/factory pause`, `/factory resume`, and `/factory priority`:
+
+```text
+/factory create-task myproj "Add metrics" --brief "Expose /metrics." --proof "GET /metrics returns 200." --start false
+/factory start-task MY-1
+/factory priority MY-1 50
+/factory amend MY-1 --brief "Expose /metrics in Prometheus text format." --proof "GET /metrics returns 200 with Prometheus text."
+/factory pause MY-1
+/factory resume MY-1
+```
 
 ## `swap-thread` examples
 
