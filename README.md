@@ -64,6 +64,8 @@ Then create a task inside Pi (or via the CLI):
 | --- | --- | --- |
 | `PI_FACTORY_DATA_DIR` | OS data dir (`~/.pi-factory`) | Directory for SQLite databases, daemon lock, socket, and `factoryd.token`. |
 | `PI_FACTORY_SOCKET` | `<dataDir>/factoryd.sock` | Unix socket path for `pi-factoryd`. |
+| `PI_FACTORY_HTTP_PORT` | _(disabled)_ | Loopback (`127.0.0.1`) HTTP and WebSocket API port for `pi-factoryd` (`0` selects an ephemeral port). |
+| `PI_FACTORY_WEB_DIR` | _(empty)_ | Directory containing a static SPA bundle served by `pi-factoryd` with `index.html` fallback. |
 | `PI_FACTORY_ROLE` | `human` | Active session role for tool visibility and `tool_call` sandboxing (`human`, `worker`, `reviewer`, `delegate`). |
 | `PI_FACTORY_TOKEN` | _(empty)_ | Per-thread bearer token required for `worker`, `reviewer`, and `delegate` sessions. Thread sessions never fall back to `factoryd.token`. |
 | `PI_FACTORY_PROTECTED_PATHS` | _(empty)_ | Comma-separated relative path prefixes (for example `.github/**,migrations/`) blocked from writes and edits on resolved paths and in shell subprocesses. |
@@ -266,15 +268,18 @@ Or open the interactive picker inside Pi:
 npx pi-factory add-project myproj /path/to/repo MY
 npx pi-factory list-tasks
 npx pi-factory get-task MY-1
+npx pi-factory web
 npx pi-factory repair
 npx pi-factory stop
 ```
 
-To run the daemon explicitly with a custom data directory or socket:
+To run the daemon explicitly with a custom data directory, socket, loopback HTTP/WebSocket API, or static web bundle:
 
 ```bash
-npx pi-factoryd --data-dir ~/.pi-factory --socket ~/.pi-factory/factoryd.sock
+npx pi-factoryd --data-dir ~/.pi-factory --socket ~/.pi-factory/factoryd.sock --http-port 0 --web-dir /path/to/pi-factory-web/dist
 ```
+
+When HTTP is enabled, `pi-factoryd` binds only to `127.0.0.1`, writes its active URL to `<dataDir>/factoryd.http` (mode `0600`), and removes that file on shutdown. `pi-factory web` ensures the daemon runs with HTTP enabled and prints a single-use launch URL (`http://127.0.0.1:<port>/auth?token=<nonce>`) that exchanges into an `HttpOnly; SameSite=Strict` session cookie and redirects to `/`. All HTTP and WebSocket requests enforce a strict `Host` allowlist and strict `Content-Security-Policy` headers. Mutating HTTP requests and WebSocket upgrades also enforce a strict `Origin` allowlist, and all `/api/*` endpoints (`GET /api/health`, `GET /api/bootstrap`, `POST /api/op/:name`, `GET /api/tasks/:key`, `GET /api/threads/:id/transcript`, and `WS /api/ws`) require cookie or bearer-token authentication.
 
 To stop a running daemon from the CLI (or programmatically via `DaemonClient.shutdown()`):
 

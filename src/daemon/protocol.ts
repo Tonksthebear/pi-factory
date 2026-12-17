@@ -10,6 +10,7 @@ export interface DaemonPaths {
   pidPath: string;
   lockPath: string;
   humanTokenPath: string;
+  httpPath: string;
 }
 
 export function daemonPaths(dataDir: string, socketPath?: string): DaemonPaths {
@@ -19,6 +20,7 @@ export function daemonPaths(dataDir: string, socketPath?: string): DaemonPaths {
     pidPath: join(dataDir, "factoryd.pid"),
     lockPath: join(dataDir, "factoryd.lock"),
     humanTokenPath: join(dataDir, "factoryd.token"),
+    httpPath: join(dataDir, "factoryd.http"),
   };
 }
 
@@ -50,6 +52,7 @@ export type DaemonRequest =
   | { id: string; method: "thread_transcript"; threadId: string; limit?: number; token?: string }
   | { id: string; method: "subscribe_thread"; threadId: string; limit?: number; token?: string }
   | { id: string; method: "unsubscribe_thread"; threadId: string; token?: string }
+  | { id: string; method: "http_launch_url"; port?: number; webDir?: string; token?: string }
   | { id: string; method: "shutdown"; token?: string }
   | { id: string; method: "op"; name: string; input: Record<string, unknown>; token?: string; claimedThreadId?: string }
   | { id: string; method: "command"; line: string; token?: string; claimedThreadId?: string }
@@ -85,6 +88,7 @@ export interface DaemonStatus {
   socketPath: string;
   startedAt: number;
   activeTasks: number;
+  httpUrl?: string;
 }
 
 export function encodeFrame(payload: DaemonRequest | DaemonServerFrame): string {

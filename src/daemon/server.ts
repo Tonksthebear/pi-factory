@@ -1,7 +1,7 @@
 // Local Unix-socket daemon server (pi-factoryd): acquires exclusive DaemonLock BEFORE opening any SQLite store or
 // pi-durable harness, holds the lock through host shutdown, and authenticates human and per-thread callers separately
 // using cryptographic bearer tokens so tokenless socket connections never obtain human authority.
-import { randomBytes, timingSafeEqual } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { createServer, type Server, type Socket } from "node:net";
 import type { Actor } from "../engine/engine.js";
@@ -9,8 +9,10 @@ import { FactoryError, Forbidden } from "../errors.js";
 import type { Factory } from "../factory.js";
 import type { FactoryEvent } from "../host/types.js";
 import { parseOperationInput, runCommandWords, splitWords, type AnyOperation } from "../operations/registry.js";
+import { DaemonHttpServer } from "./http-server.js";
 import { DaemonAlreadyRunningError, DaemonLock } from "./lock.js";
 import { ThreadStreamManager } from "./thread-stream.js";
+import { canonicalizeDir, constantTimeEquals } from "./utils.js";
 import {
   daemonPaths,
   encodeFrame,
@@ -35,6 +37,10 @@ export interface DaemonServerOptions {
   factory?: Factory;
   /** Optional explicit human bearer token; a 32-byte random token is generated and persisted (0600) by default. */
   humanToken?: string;
+  /** Optional loopback (127.0.0.1) HTTP/WS port (0 picks an ephemeral port; omitted disables HTTP unless webDir is set). */
+  httpPort?: number;
+  /** Optional directory containing a static SPA bundle served by the loopback HTTP server. */
+  webDir?: string;
   /** Whether close() also closes factory.host before releasing the exclusive lock (default true when openFactory is used). */
   closeHostOnShutdown?: boolean;
 }
@@ -44,12 +50,6 @@ function writeAtomicSecret(path: string, value: string): void {
   writeFileSync(tmp, `${value}\n`, { encoding: "utf8", mode: 0o600 });
   chmodSync(tmp, 0o600);
   renameSync(tmp, path);
-}
-
-function constantTimeEquals(a: string, b: string): boolean {
-  const left = Buffer.from(a, "utf8");
-  const right = Buffer.from(b, "utf8");
-  return left.length === right.length && timingSafeEqual(left, right);
 }
 
 type ResolvedAuth =
@@ -95,6 +95,8 @@ export class DaemonServer {
   #broadcasting = false;
   readonly #unsubscribeEvents: () => void;
   readonly #unregisterHumanSecret: () => void;
+  #httpServer: DaemonHttpServer | null = null;
+  #httpStartup: Promise<DaemonHttpServer> | null = null;
   #closed = false;
 
   private constructor(
@@ -232,6 +234,25 @@ export class DaemonServer {
       chmodSync(paths.socketPath, 0o600);
       writeAtomicSecret(paths.humanTokenPath, humanToken);
       writeAtomicSecret(paths.pidPath, String(process.pid));
+
+      if (options.httpPort !== undefined || options.webDir !== undefined) {
+        try {
+          await daemon.ensureHttpServer({
+            port: options.httpPort ?? 0,
+            ...(options.webDir === undefined ? {} : { webDir: options.webDir }),
+          });
+        } catch (httpError) {
+          await daemon.close();
+          throw httpError;
+        }
+      } else if (existsSync(paths.httpPath)) {
+        try {
+          unlinkSync(paths.httpPath);
+        } catch {
+          // Ignore stale http file cleanup errors.
+        }
+      }
+
       return daemon;
     } catch (error) {
       if (openedFactory !== null) {
@@ -250,6 +271,83 @@ export class DaemonServer {
     return this.paths.socketPath;
   }
 
+  get httpUrl(): string | null {
+    return this.#httpServer?.url ?? null;
+  }
+
+  get httpPort(): number | null {
+    return this.#httpServer?.port ?? null;
+  }
+
+  issueHttpLaunchUrl(): string {
+    if (this.#httpServer === null) {
+      throw new FactoryError("HTTP server is not enabled on this daemon.");
+    }
+    return this.#httpServer.issueLaunchUrl();
+  }
+
+  #reconcileHttpConfig(httpServer: DaemonHttpServer, options: { port?: number; webDir?: string }): void {
+    if (options.port !== undefined && options.port !== 0 && options.port !== httpServer.port) {
+      throw new FactoryError(`HTTP server is already running on port ${httpServer.port}; requested port ${options.port} conflicts.`);
+    }
+    if (options.webDir !== undefined) {
+      const requested = canonicalizeDir(options.webDir);
+      if (httpServer.webDir === null) {
+        httpServer.setWebDir(options.webDir);
+      } else if (httpServer.webDir !== requested) {
+        throw new FactoryError(`HTTP server is already serving web directory "${httpServer.webDir}"; requested "${requested}" conflicts.`);
+      }
+    }
+  }
+
+  async ensureHttpServer(options: { port?: number; webDir?: string } = {}): Promise<DaemonHttpServer> {
+    if (this.#closed) {
+      throw new FactoryError("Daemon is shutting down.");
+    }
+    if (this.#httpServer !== null) {
+      this.#reconcileHttpConfig(this.#httpServer, options);
+      return this.#httpServer;
+    }
+    if (this.#httpStartup !== null) {
+      const httpServer = await this.#httpStartup;
+      if (this.#closed) {
+        throw new FactoryError("Daemon is shutting down.");
+      }
+      this.#reconcileHttpConfig(httpServer, options);
+      return httpServer;
+    }
+
+    const startup = (async () => {
+      const httpServer = await DaemonHttpServer.start({
+        factory: this.factory,
+        humanToken: this.humanToken,
+        port: options.port ?? 0,
+        dataDir: this.paths.dataDir,
+        ...(options.webDir === undefined ? {} : { webDir: options.webDir }),
+      });
+      try {
+        if (this.#closed) {
+          throw new FactoryError("Daemon is shutting down.");
+        }
+        writeAtomicSecret(this.paths.httpPath, httpServer.url);
+        this.#httpServer = httpServer;
+        return httpServer;
+      } catch (error) {
+        await httpServer.close();
+        throw error;
+      }
+    })();
+
+    this.#httpStartup = startup;
+    try {
+      return await startup;
+    } finally {
+      if (this.#httpStartup === startup) {
+        this.#httpStartup = null;
+      }
+    }
+  }
+
   status(): DaemonStatus {
     const activeTasks = this.factory.engine.tasks().filter((t) => t.phase !== "done" && t.phase !== "cancelled").length;
     return {
@@ -257,6 +355,7 @@ export class DaemonServer {
       socketPath: this.paths.socketPath,
       startedAt: this.startedAt,
       activeTasks,
+      ...(this.#httpServer === null ? {} : { httpUrl: this.#httpServer.url }),
     };
   }
 
@@ -570,6 +669,19 @@ export class DaemonServer {
         const result = this.#threadStreams.unsubscribe(socket, auth, request.threadId);
         return { id: request.id, ok: true, result };
       }
+      case "http_launch_url": {
+        const { actor } = this.#resolveAuth(request);
+        if (actor !== null) throw new Forbidden("Only the person can open the web UI.");
+        const httpServer = await this.ensureHttpServer({
+          ...(request.port === undefined ? {} : { port: request.port }),
+          ...(request.webDir === undefined ? {} : { webDir: request.webDir }),
+        });
+        return {
+          id: request.id,
+          ok: true,
+          result: { url: httpServer.url, launchUrl: httpServer.issueLaunchUrl() },
+        };
+      }
       case "shutdown": {
         const { actor } = this.#resolveAuth(request);
         if (actor !== null) throw new Forbidden("Only the person can shut down pi-factoryd.");
@@ -641,8 +753,16 @@ export class DaemonServer {
         socket.destroy();
       }
       this.#sockets.clear();
-      await new Promise<void>((resolve) => this.server.close(() => resolve()));
-      for (const file of [this.paths.socketPath, this.paths.pidPath, this.paths.humanTokenPath]) {
+      await new Promise<void>((resolveClose) => this.server.close(() => resolveClose()));
+      if (this.#httpStartup !== null) {
+        await this.#httpStartup.catch(() => undefined);
+      }
+      if (this.#httpServer !== null) {
+        const httpServer = this.#httpServer;
+        this.#httpServer = null;
+        await httpServer.close();
+      }
+      for (const file of [this.paths.socketPath, this.paths.pidPath, this.paths.humanTokenPath, this.paths.httpPath]) {
         try {
           if (existsSync(file)) unlinkSync(file);
         } catch {

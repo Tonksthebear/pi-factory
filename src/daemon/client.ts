@@ -645,6 +645,16 @@ export class DaemonClient {
     return res.result;
   }
 
+  async httpLaunchUrl(options: { port?: number; webDir?: string } = {}): Promise<{ url: string; launchUrl: string }> {
+    const res = await this.#request({
+      method: "http_launch_url",
+      ...(options.port === undefined ? {} : { port: options.port }),
+      ...(options.webDir === undefined ? {} : { webDir: options.webDir }),
+      ...(this.#token === undefined ? {} : { token: this.#token }),
+    });
+    return res.result as { url: string; launchUrl: string };
+  }
+
   async shutdown(): Promise<void> {
     await this.#request({ method: "shutdown", ...(this.#token === undefined ? {} : { token: this.#token }) });
   }

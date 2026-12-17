@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 // Standalone pi-factory CLI executable: auto-starts pi-factoryd on demand and runs one /factory command line,
-// or daemon administrative commands (`add-project`, `stop` / `shutdown`).
+// or daemon administrative commands (`add-project`, `web`, `stop` / `shutdown`).
 import { resolve } from "node:path";
 import { defaultDataDir, ensureDaemon } from "./autostart.js";
+import { parseHttpPort } from "./utils.js";
 
 async function main(): Promise<void> {
   const argv = process.argv.slice(2);
@@ -17,12 +18,50 @@ async function main(): Promise<void> {
     else commandArgs.push(arg);
   }
 
+  const [sub, ...rest] = commandArgs;
+  if (sub === "web") {
+    let httpPort: number | undefined =
+      process.env.PI_FACTORY_HTTP_PORT !== undefined && process.env.PI_FACTORY_HTTP_PORT.trim() !== ""
+        ? parseHttpPort(process.env.PI_FACTORY_HTTP_PORT, "PI_FACTORY_HTTP_PORT")
+        : undefined;
+    let webDir: string | undefined =
+      process.env.PI_FACTORY_WEB_DIR !== undefined && process.env.PI_FACTORY_WEB_DIR.trim() !== ""
+        ? resolve(process.env.PI_FACTORY_WEB_DIR.trim())
+        : undefined;
+    for (let i = 0; i < rest.length; i += 1) {
+      const arg = rest[i]!;
+      if (arg === "--http-port" && rest[i + 1] !== undefined) httpPort = parseHttpPort(rest[++i]!, "--http-port");
+      else if (arg === "--web-dir" && rest[i + 1] !== undefined) webDir = resolve(rest[++i]!);
+    }
+
+    const daemonArgs = ["--http-port", String(httpPort ?? 0)];
+    if (webDir !== undefined) daemonArgs.push("--web-dir", webDir);
+
+    const client = await ensureDaemon({
+      dataDir,
+      ...(socketPath === undefined ? {} : { socketPath }),
+      daemonArgs,
+    });
+    try {
+      const { launchUrl } = await client.httpLaunchUrl({
+        ...(httpPort === undefined ? {} : { port: httpPort }),
+        ...(webDir === undefined ? {} : { webDir }),
+      });
+      process.stdout.write(`${launchUrl}\n`);
+    } catch (error) {
+      process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
+      process.exitCode = 1;
+    } finally {
+      client.close();
+    }
+    return;
+  }
+
   const client = await ensureDaemon({
     dataDir,
     ...(socketPath === undefined ? {} : { socketPath }),
   });
   try {
-    const [sub, ...rest] = commandArgs;
     if (sub === "stop" || sub === "shutdown") {
       await client.shutdown();
       process.stdout.write("Stopped pi-factoryd.\n");
@@ -50,4 +89,7 @@ async function main(): Promise<void> {
   }
 }
 
-void main();
+void main().catch((error) => {
+  process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
+  process.exitCode = 1;
+});
