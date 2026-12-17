@@ -66,6 +66,9 @@ Then create a task inside Pi (or via the CLI):
 | `PI_FACTORY_SOCKET` | `<dataDir>/factoryd.sock` | Unix socket path for `pi-factoryd`. |
 | `PI_FACTORY_HTTP_PORT` | _(disabled)_ | Loopback (`127.0.0.1`) HTTP and WebSocket API port for `pi-factoryd` (`0` selects an ephemeral port). |
 | `PI_FACTORY_WEB_DIR` | _(empty)_ | Directory containing a static SPA bundle served by `pi-factoryd` with `index.html` fallback. |
+| `PI_FACTORY_ALLOWED_ORIGINS` | _(empty)_ | Comma-separated opt-in HTTPS/VPN origins (for example `https://my-mac.tailnet.ts.net`) added to the HTTP/WS `Host`, `Origin`, and CSP `connect-src` allowlists. |
+| `PI_FACTORY_TRUST_PROXY` | `false` | Set to `1` or `true` behind a local HTTPS reverse proxy so `X-Forwarded-Proto: https` adds `Secure` to the `HttpOnly; SameSite=Strict` session cookie. |
+| `PI_FACTORY_VAPID_SUBJECT` | _(first HTTPS allowed origin, or `mailto:pi-factory@example.com`)_ | Optional VAPID contact URI (`mailto:you@example.com` or `https://...`) for Web Push. Updates `<dataDir>/vapid.json` without rotating the existing keypair. |
 | `PI_FACTORY_ROLE` | `human` | Active session role for tool visibility and `tool_call` sandboxing (`human`, `worker`, `reviewer`, `delegate`). |
 | `PI_FACTORY_TOKEN` | _(empty)_ | Per-thread bearer token required for `worker`, `reviewer`, and `delegate` sessions. Thread sessions never fall back to `factoryd.token`. |
 | `PI_FACTORY_PROTECTED_PATHS` | _(empty)_ | Comma-separated relative path prefixes (for example `.github/**,migrations/`) blocked from writes and edits on resolved paths and in shell subprocesses. |
@@ -279,7 +282,30 @@ To run the daemon explicitly with a custom data directory, socket, loopback HTTP
 npx pi-factoryd --data-dir ~/.pi-factory --socket ~/.pi-factory/factoryd.sock --http-port 0 --web-dir /path/to/pi-factory-web/dist
 ```
 
-When HTTP is enabled, `pi-factoryd` binds only to `127.0.0.1`, writes its active URL to `<dataDir>/factoryd.http` (mode `0600`), and removes that file on shutdown. `pi-factory web` ensures the daemon runs with HTTP enabled and prints a single-use launch URL (`http://127.0.0.1:<port>/auth?token=<nonce>`) that exchanges into an `HttpOnly; SameSite=Strict` session cookie and redirects to `/`. All HTTP and WebSocket requests enforce a strict `Host` allowlist and strict `Content-Security-Policy` headers. Mutating HTTP requests and WebSocket upgrades also enforce a strict `Origin` allowlist, and all `/api/*` endpoints (`GET /api/health`, `GET /api/bootstrap`, `POST /api/op/:name`, `GET /api/tasks/:key`, `GET /api/threads/:id/transcript`, and `WS /api/ws`) require cookie or bearer-token authentication.
+When HTTP is enabled, `pi-factoryd` binds only to `127.0.0.1`, writes its active URL to `<dataDir>/factoryd.http` (mode `0600`), and removes that file on shutdown. `pi-factory web` ensures the daemon runs with HTTP enabled and prints a single-use launch URL (`http://127.0.0.1:<port>/auth?token=<nonce>`) that exchanges into an `HttpOnly; SameSite=Strict` session cookie and redirects to `/`. All HTTP and WebSocket requests enforce a strict `Host` allowlist and strict `Content-Security-Policy` headers. Mutating HTTP requests and WebSocket upgrades also enforce a strict `Origin` allowlist, and all `/api/*` endpoints (`GET /api/health`, `GET /api/bootstrap`, `POST /api/op/:name`, `GET /api/tasks/:key`, `GET /api/threads/:id/transcript`, `GET /api/push/vapid-key`, `POST /api/push/subscribe`, `DELETE /api/push/subscribe`, `POST /api/push/test`, and `WS /api/ws`) require cookie or bearer-token authentication.
+
+### VPN, HTTPS reverse proxy, and iOS PWA Web Push
+
+`pi-factoryd` always binds to `127.0.0.1` by default and includes built-in RFC 8291 (`aes128gcm`) and RFC 8292 (VAPID) Web Push support with zero external accounts or dependencies. On first HTTP start, the daemon generates a local ECDSA P-256 VAPID keypair in `<dataDir>/vapid.json` (mode `0600`) and stores push subscriptions in SQLite.
+
+To receive locked-screen iOS Home Screen PWA and desktop push notifications over a private VPN (such as Tailscale Serve or Caddy):
+
+1. Start `pi-factoryd` on a fixed loopback port with your HTTPS VPN origin and trusted proxy headers enabled:
+
+   ```bash
+   PI_FACTORY_HTTP_PORT=4319 \
+   PI_FACTORY_WEB_DIR=/path/to/pi-factory-web/dist \
+   PI_FACTORY_ALLOWED_ORIGINS=https://my-mac.tailnet.ts.net \
+   PI_FACTORY_TRUST_PROXY=1 \
+   PI_FACTORY_VAPID_SUBJECT=mailto:you@example.com \
+   npx pi-factoryd
+   ```
+
+   When `PI_FACTORY_VAPID_SUBJECT` is omitted and `PI_FACTORY_ALLOWED_ORIGINS` contains an `https://` origin, `pi-factoryd` uses that `https://` origin as the VAPID subject (compatible with Apple Push). Setting `PI_FACTORY_VAPID_SUBJECT` updates the subject in `<dataDir>/vapid.json` without rotating the existing keypair.
+
+2. Point your HTTPS reverse proxy at `http://127.0.0.1:4319` and forward `Host` and `X-Forwarded-Proto: https` (for example, `tailscale serve --bg http://127.0.0.1:4319`).
+3. Open `https://my-mac.tailnet.ts.net` on iOS Safari, tap **Share → Add to Home Screen**, open the installed web app, sign in, and enable notifications.
+4. `pi-factoryd` automatically dispatches encrypted push notifications for human-held decision cards (`card_opened`), failed gates (`gate_failed`), and merged tasks (`merged`), and removes expired subscriptions when the push service returns `404` or `410`.
 
 To stop a running daemon from the CLI (or programmatically via `DaemonClient.shutdown()`):
 

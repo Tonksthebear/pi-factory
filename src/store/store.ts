@@ -281,6 +281,17 @@ export interface ThreadDeliveryRow {
   done_at: number | null;
 }
 
+export interface PushSubscriptionRow {
+  id: string;
+  endpoint: string;
+  p256dh: string;
+  auth: string;
+  label: string | null;
+  created_at: number;
+  last_success_at: number | null;
+  last_error: string | null;
+}
+
 export interface EffectRow {
   id: number;
   task_key: string;
@@ -1280,5 +1291,68 @@ export class Store {
     return this.db
       .prepare("UPDATE thread_deliveries SET status = 'pending', attempts = 0, done_at = NULL WHERE status = 'failed' RETURNING *")
       .all() as ThreadDeliveryRow[];
+  }
+
+  // ── Web Push subscriptions ────────────────────────────────────────────────────────────────────────────────────
+
+  upsertPushSubscription(input: {
+    id: string;
+    endpoint: string;
+    p256dh: string;
+    auth: string;
+    label?: string | null;
+  }): PushSubscriptionRow {
+    const label = input.label ?? null;
+    this.db
+      .prepare(
+        `INSERT INTO push_subscriptions (id, endpoint, p256dh, auth, label, created_at, last_success_at, last_error)
+         VALUES (?, ?, ?, ?, ?, ?, NULL, NULL)
+         ON CONFLICT(endpoint) DO UPDATE SET
+           id = excluded.id,
+           p256dh = excluded.p256dh,
+           auth = excluded.auth,
+           label = COALESCE(excluded.label, push_subscriptions.label),
+           created_at = excluded.created_at,
+           last_success_at = NULL,
+           last_error = NULL`,
+      )
+      .run(input.id, input.endpoint, input.p256dh, input.auth, label, this.now());
+    return this.db.prepare("SELECT * FROM push_subscriptions WHERE endpoint = ?").get(input.endpoint) as PushSubscriptionRow;
+  }
+
+  pushSubscriptions(): PushSubscriptionRow[] {
+    return this.db.prepare("SELECT * FROM push_subscriptions ORDER BY created_at, id").all() as PushSubscriptionRow[];
+  }
+
+  pushSubscriptionByEndpoint(endpoint: string): PushSubscriptionRow | null {
+    return (this.db.prepare("SELECT * FROM push_subscriptions WHERE endpoint = ?").get(endpoint) as PushSubscriptionRow | undefined) ?? null;
+  }
+
+  deletePushSubscription(endpoint: string): boolean {
+    return this.db.prepare("DELETE FROM push_subscriptions WHERE endpoint = ?").run(endpoint).changes > 0;
+  }
+
+  deletePushSubscriptionIfMatch(endpoint: string, expected: { id: string; p256dh: string; auth: string }): boolean {
+    return (
+      this.db
+        .prepare("DELETE FROM push_subscriptions WHERE endpoint = ? AND id = ? AND p256dh = ? AND auth = ?")
+        .run(endpoint, expected.id, expected.p256dh, expected.auth).changes > 0
+    );
+  }
+
+  recordPushSuccessIfMatch(endpoint: string, expected: { id: string; p256dh: string; auth: string }): boolean {
+    return (
+      this.db
+        .prepare("UPDATE push_subscriptions SET last_success_at = ?, last_error = NULL WHERE endpoint = ? AND id = ? AND p256dh = ? AND auth = ?")
+        .run(this.now(), endpoint, expected.id, expected.p256dh, expected.auth).changes > 0
+    );
+  }
+
+  recordPushErrorIfMatch(endpoint: string, expected: { id: string; p256dh: string; auth: string }, error: string): boolean {
+    return (
+      this.db
+        .prepare("UPDATE push_subscriptions SET last_error = ? WHERE endpoint = ? AND id = ? AND p256dh = ? AND auth = ?")
+        .run(error, endpoint, expected.id, expected.p256dh, expected.auth).changes > 0
+    );
   }
 }

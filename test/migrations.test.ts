@@ -92,6 +92,31 @@ describe("MIGRATIONS", () => {
     expect(MIGRATIONS[77]).toMatch(/^CREATE TABLE project_person_notes \(/);
   });
 
+  it("creates push_subscriptions with the expected columns and unique endpoint constraint at migration 78", () => {
+    const db = openDatabase(":memory:");
+    migrate(db, MIGRATIONS.slice(0, 79));
+    const cols = (db.prepare("PRAGMA table_info(push_subscriptions)").all() as Array<{ name: string; notnull: number; pk: number }>).map(
+      (c) => ({ name: c.name, notnull: c.notnull, pk: c.pk }),
+    );
+    expect(cols).toEqual([
+      { name: "id", notnull: 0, pk: 1 },
+      { name: "endpoint", notnull: 1, pk: 0 },
+      { name: "p256dh", notnull: 1, pk: 0 },
+      { name: "auth", notnull: 1, pk: 0 },
+      { name: "label", notnull: 0, pk: 0 },
+      { name: "created_at", notnull: 1, pk: 0 },
+      { name: "last_success_at", notnull: 0, pk: 0 },
+      { name: "last_error", notnull: 0, pk: 0 },
+    ]);
+    const indexes = db.prepare("PRAGMA index_list(push_subscriptions)").all() as Array<{ name: string; unique: number }>;
+    const uniqueEndpoint = indexes.some((idx) => {
+      if (idx.unique !== 1) return false;
+      const info = db.prepare(`PRAGMA index_info('${idx.name}')`).all() as Array<{ name: string }>;
+      return info.length === 1 && info[0]!.name === "endpoint";
+    });
+    expect(uniqueEndpoint).toBe(true);
+  });
+
   it("applies the rest to a database that has the first ones, and is idempotent", () => {
     const db = openDatabase(":memory:");
     migrate(db, MIGRATIONS.slice(0, 3));

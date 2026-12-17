@@ -306,6 +306,8 @@ export interface FactoryEvent {
   actor?: string;
   body: string;
   at: number;
+  /** Optional card ID for card lifecycle events (`card`, `card_routed`, `card_escalated`). */
+  cardId?: string;
   /** Optional delivery mode hint for interactive Pi watch notices (`pi.sendMessage`). */
   deliverAs?: "steer" | "followUp" | "nextTurn";
 }

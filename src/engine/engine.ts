@@ -178,7 +178,7 @@ export class Engine {
   readonly #slots: ReturnType<typeof createSlotAdmission>;
   /** Track active pause/unblocks hold reasons per thread so scheduler admission can release held workers cleanly. */
   readonly #pausedThreadHolds = new Map<string, Set<string>>();
-  readonly #pendingEmits: { id: number; taskKey: string | null; kind: string; actor: string; body: string }[] = [];
+  readonly #pendingEmits: { id: number; taskKey: string | null; kind: string; actor: string; body: string; cardId?: string }[] = [];
   readonly #interactiveSubscriberCounts = new Map<string, number>();
   readonly #maxRunning: number;
   readonly #checkTimeoutMs: number;
@@ -260,7 +260,7 @@ export class Engine {
       project: (projectId) => this.#project(projectId),
       loadTask: (key) => this.#load(key),
       atomic: (work, drain) => this.#atomic(work, drain),
-      event: (taskKey, kind, actor, body) => this.#event(taskKey, kind, actor, body),
+      event: (taskKey, kind, actor, body, cardId) => this.#event(taskKey, kind, actor, body, cardId),
       message: (taskKey, threadId, body, role, cardId) => this.#message(taskKey, threadId, body, role, cardId),
       refuseOwn: (by, on, what) => this.refuseOwn(by, on, what),
       isWorkerInLineage: (threadId, task) => {
@@ -439,9 +439,16 @@ export class Engine {
     return result;
   }
 
-  #event(taskKey: string | null, kind: string, actor: string, body: string): void {
+  #event(taskKey: string | null, kind: string, actor: string, body: string, cardId?: string): void {
     const row = this.store.insertEvent({ taskKey, kind, actor, body });
-    this.#pendingEmits.push({ id: row.id, taskKey, kind, actor, body });
+    this.#pendingEmits.push({
+      id: row.id,
+      taskKey,
+      kind,
+      actor,
+      body,
+      ...(cardId === undefined ? {} : { cardId }),
+    });
   }
 
   /** Register an active interactive Pi thread connected to the daemon event stream (ref-counted for multi-socket sessions). */
@@ -1788,7 +1795,7 @@ export class Engine {
         const role: SwapRole = target.kind === "orchestrator" ? "orchestrator" : target.kind === "delegate" ? "delegate" : "lead";
         this.#message(task.key, target.threadId, formatHolderCardPrompt(task, created, target.kind), role, created.id);
       }
-      this.#event(task.key, "card", actorWords(by), `Asked (${cardHolderLabel(created)}): ${input.question}`);
+      this.#event(task.key, "card", actorWords(by), `Asked (${cardHolderLabel(created)}): ${input.question}`, id);
     });
     return this.store.card(id)!;
   }
@@ -1969,7 +1976,7 @@ export class Engine {
         if (again === null || again.run.waiting_card_id !== null || this.#isHeldFromRunning(again.task)) return;
         this.store.insertCard({ id: cardId, taskKey: task.key, kind: "gate", threadId: null, runId, itemId: item.id, question: `${item.label} (commit ${short(again.run.commit_sha)}): ${item.prompt}`, options: [{ id: "pass", label: "Yes" }, { id: "fail", label: "No" }] });
         this.store.updateRun(runId, { waiting_card_id: cardId });
-        this.#event(task.key, "card", "factory", `The gate asks the person: ${item.label}`);
+        this.#event(task.key, "card", "factory", `The gate asks the person: ${item.label}`, cardId);
       });
       return;
     }

@@ -4,9 +4,11 @@
 // exits cleanly on SIGTERM/SIGINT.
 import { openDaemonFactory } from "../host/daemon-host.js";
 import { defaultDataDir } from "./autostart.js";
+import { parseAllowedOrigins, parseTrustProxy, type AllowedOriginsConfig } from "./http-server.js";
 import { DaemonAlreadyRunningError } from "./lock.js";
 import { DaemonServer } from "./server.js";
 import { parseHttpPort } from "./utils.js";
+import { validateVapidSubject } from "./web-push.js";
 
 function parseArgs(argv: readonly string[]): {
   dataDir: string;
@@ -15,6 +17,9 @@ function parseArgs(argv: readonly string[]): {
   agentDir?: string;
   httpPort?: number;
   webDir?: string;
+  allowedOrigins?: AllowedOriginsConfig;
+  trustProxy: boolean;
+  vapidSubject?: string;
 } {
   let dataDir = defaultDataDir();
   let socketPath: string | undefined;
@@ -28,6 +33,17 @@ function parseArgs(argv: readonly string[]): {
     process.env.PI_FACTORY_WEB_DIR !== undefined && process.env.PI_FACTORY_WEB_DIR.trim() !== ""
       ? process.env.PI_FACTORY_WEB_DIR.trim()
       : undefined;
+  const rawAllowedOrigins =
+    process.env.PI_FACTORY_ALLOWED_ORIGINS !== undefined && process.env.PI_FACTORY_ALLOWED_ORIGINS.trim() !== ""
+      ? process.env.PI_FACTORY_ALLOWED_ORIGINS.trim()
+      : undefined;
+  const allowedOrigins = rawAllowedOrigins === undefined ? undefined : parseAllowedOrigins(rawAllowedOrigins);
+  const trustProxy = parseTrustProxy(process.env.PI_FACTORY_TRUST_PROXY);
+  const rawVapidSubject =
+    process.env.PI_FACTORY_VAPID_SUBJECT !== undefined && process.env.PI_FACTORY_VAPID_SUBJECT.trim() !== ""
+      ? process.env.PI_FACTORY_VAPID_SUBJECT.trim()
+      : undefined;
+  const vapidSubject = rawVapidSubject === undefined ? undefined : validateVapidSubject(rawVapidSubject);
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]!;
@@ -45,6 +61,9 @@ function parseArgs(argv: readonly string[]): {
     ...(agentDir === undefined ? {} : { agentDir }),
     ...(httpPort === undefined ? {} : { httpPort }),
     ...(webDir === undefined ? {} : { webDir }),
+    ...(allowedOrigins === undefined ? {} : { allowedOrigins }),
+    ...(vapidSubject === undefined ? {} : { vapidSubject }),
+    trustProxy,
   };
 }
 
@@ -63,6 +82,9 @@ async function main(): Promise<void> {
       ...(opts.socketPath === undefined ? {} : { socketPath: opts.socketPath }),
       ...(opts.httpPort === undefined ? {} : { httpPort: opts.httpPort }),
       ...(opts.webDir === undefined ? {} : { webDir: opts.webDir }),
+      ...(opts.allowedOrigins === undefined ? {} : { allowedOrigins: opts.allowedOrigins }),
+      ...(opts.vapidSubject === undefined ? {} : { vapidSubject: opts.vapidSubject }),
+      trustProxy: opts.trustProxy,
       closeHostOnShutdown: true,
       openFactory: ({ dataDir, socketPath }) =>
         openDaemonFactory({

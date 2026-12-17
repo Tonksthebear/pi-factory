@@ -527,4 +527,15 @@ export const MIGRATIONS: readonly string[] = [
     body TEXT NOT NULL,
     updated_at INTEGER NOT NULL
   )`,
+  // 78: Web Push subscriptions (RFC 8291/8292) persisted locally by pi-factoryd.
+  `CREATE TABLE push_subscriptions (
+    id TEXT PRIMARY KEY,
+    endpoint TEXT NOT NULL UNIQUE,
+    p256dh TEXT NOT NULL,
+    auth TEXT NOT NULL,
+    label TEXT,
+    created_at INTEGER NOT NULL,
+    last_success_at INTEGER,
+    last_error TEXT
+  )`,
 ];

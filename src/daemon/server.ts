@@ -2,17 +2,17 @@
 // pi-durable harness, holds the lock through host shutdown, and authenticates human and per-thread callers separately
 // using cryptographic bearer tokens so tokenless socket connections never obtain human authority.
 import { randomBytes } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, unlinkSync } from "node:fs";
 import { createServer, type Server, type Socket } from "node:net";
 import type { Actor } from "../engine/engine.js";
 import { FactoryError, Forbidden } from "../errors.js";
 import type { Factory } from "../factory.js";
 import type { FactoryEvent } from "../host/types.js";
 import { parseOperationInput, runCommandWords, splitWords, type AnyOperation } from "../operations/registry.js";
-import { DaemonHttpServer } from "./http-server.js";
+import { DaemonHttpServer, type AllowedOriginsConfig } from "./http-server.js";
 import { DaemonAlreadyRunningError, DaemonLock } from "./lock.js";
 import { ThreadStreamManager } from "./thread-stream.js";
-import { canonicalizeDir, constantTimeEquals } from "./utils.js";
+import { canonicalizeDir, constantTimeEquals, writeAtomicSecretFile } from "./utils.js";
 import {
   daemonPaths,
   encodeFrame,
@@ -41,15 +41,18 @@ export interface DaemonServerOptions {
   httpPort?: number;
   /** Optional directory containing a static SPA bundle served by the loopback HTTP server. */
   webDir?: string;
+  /** Opt-in allowed VPN/HTTPS origins (pre-parsed config, comma-separated string, or array) for Host/Origin/CSP allowlists. */
+  allowedOrigins?: AllowedOriginsConfig | string | readonly string[];
+  /** Opt-in reverse-proxy trust (`PI_FACTORY_TRUST_PROXY=1`): honors `X-Forwarded-Proto: https` for `Secure` cookies. */
+  trustProxy?: boolean;
+  /** Optional VAPID subject URI (`mailto:...` or `https://...`) for Web Push. */
+  vapidSubject?: string;
   /** Whether close() also closes factory.host before releasing the exclusive lock (default true when openFactory is used). */
   closeHostOnShutdown?: boolean;
 }
 
 function writeAtomicSecret(path: string, value: string): void {
-  const tmp = `${path}.tmp.${process.pid}`;
-  writeFileSync(tmp, `${value}\n`, { encoding: "utf8", mode: 0o600 });
-  chmodSync(tmp, 0o600);
-  renameSync(tmp, path);
+  writeAtomicSecretFile(path, `${value}\n`);
 }
 
 type ResolvedAuth =
@@ -97,6 +100,9 @@ export class DaemonServer {
   readonly #unregisterHumanSecret: () => void;
   #httpServer: DaemonHttpServer | null = null;
   #httpStartup: Promise<DaemonHttpServer> | null = null;
+  readonly #allowedOrigins: AllowedOriginsConfig | string | readonly string[] | undefined;
+  readonly #trustProxy: boolean;
+  readonly #vapidSubject: string | undefined;
   #closed = false;
 
   private constructor(
@@ -106,10 +112,16 @@ export class DaemonServer {
     readonly factory: Factory,
     humanToken: string,
     private readonly closeHostOnShutdown: boolean,
+    allowedOrigins: AllowedOriginsConfig | string | readonly string[] | undefined,
+    trustProxy: boolean,
+    vapidSubject: string | undefined,
   ) {
     this.paths = paths;
     this.startedAt = Date.now();
     this.humanToken = humanToken;
+    this.#allowedOrigins = allowedOrigins;
+    this.#trustProxy = trustProxy;
+    this.#vapidSubject = vapidSubject;
     this.#unregisterHumanSecret = factory.engine.registerRedactedSecret(humanToken);
     this.#threadStreams = new ThreadStreamManager({
       engine: factory.engine,
@@ -214,7 +226,17 @@ export class DaemonServer {
       // Scrub any human token from the daemon's own process.env so child processes cannot inherit it.
       delete process.env.PI_FACTORY_HUMAN_TOKEN;
       const server = createServer();
-      const daemon = new DaemonServer(paths, lock, server, factory, humanToken, closeHostOnShutdown);
+      const daemon = new DaemonServer(
+        paths,
+        lock,
+        server,
+        factory,
+        humanToken,
+        closeHostOnShutdown,
+        options.allowedOrigins,
+        options.trustProxy ?? false,
+        options.vapidSubject,
+      );
       server.on("connection", (socket) => daemon.#handleConnection(socket));
 
       await new Promise<void>((resolve, reject) => {
@@ -324,6 +346,9 @@ export class DaemonServer {
         port: options.port ?? 0,
         dataDir: this.paths.dataDir,
         ...(options.webDir === undefined ? {} : { webDir: options.webDir }),
+        ...(this.#allowedOrigins === undefined ? {} : { allowedOrigins: this.#allowedOrigins }),
+        ...(this.#vapidSubject === undefined ? {} : { vapidSubject: this.#vapidSubject }),
+        trustProxy: this.#trustProxy,
       });
       try {
         if (this.#closed) {

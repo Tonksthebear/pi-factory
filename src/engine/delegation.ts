@@ -149,7 +149,7 @@ export interface DelegationDeps {
   project: (projectId: string) => ProjectRow;
   loadTask: (key: string) => TaskRow;
   atomic: <T>(work: () => T, drain?: boolean) => T;
-  event: (taskKey: string | null, kind: string, actor: string, body: string) => void;
+  event: (taskKey: string | null, kind: string, actor: string, body: string, cardId?: string) => void;
   message: (taskKey: string, threadId: string | null, body: string, role?: SwapRole, cardId?: string | null) => void;
   refuseOwn: (by: Actor, on: { projectId: string } | { task: TaskRow }, what: string) => void;
   isWorkerInLineage: (threadId: string, task: TaskRow) => boolean;
@@ -272,6 +272,7 @@ export function createDelegation(deps: DelegationDeps) {
       options.recordHop ? "card_escalated" : "card_routed",
       options.actor,
       `Card ${card.id} routed to ${cardHolderLabel(updated)}${reasonSuffix}.`,
+      card.id,
     );
     return updated;
   };
@@ -623,7 +624,7 @@ export function createDelegation(deps: DelegationDeps) {
       if (target.threadId !== null) {
         message(task.key, target.threadId, formatHolderCardPrompt(task, created, target.kind), holderSwapRole(target.kind), created.id);
       }
-      event(task.key, "card", "factory", `Stop card ${id} opened for ${task.key} (holder: ${cardHolderLabel(created)}).`);
+      event(task.key, "card", "factory", `Stop card ${id} opened for ${task.key} (holder: ${cardHolderLabel(created)}).`, id);
       return created;
     });
   };
@@ -711,7 +712,7 @@ export function createDelegation(deps: DelegationDeps) {
       personOnly: true,
       escalationJson: JSON.stringify([hop]),
     });
-    event(task.key, "card", actorWords(by), `Asked the person (card ${personCardId}): ${question}`);
+    event(task.key, "card", actorWords(by), `Asked the person (card ${personCardId}): ${question}`, personCardId);
     return store.card(personCardId)!;
   };
 

@@ -1,7 +1,14 @@
-// Shared validation, path canonicalization, and constant-time comparison helpers for pi-factoryd and pi-factory CLI.
-import { timingSafeEqual } from "node:crypto";
-import { existsSync, realpathSync } from "node:fs";
+// Shared validation, path canonicalization, atomic secret persistence, and constant-time comparison helpers for pi-factoryd and pi-factory CLI.
+import { randomBytes, timingSafeEqual } from "node:crypto";
+import { chmodSync, existsSync, realpathSync, renameSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
+
+export function writeAtomicSecretFile(filePath: string, content: string): void {
+  const tmp = `${filePath}.tmp.${process.pid}.${randomBytes(4).toString("hex")}`;
+  writeFileSync(tmp, content, { encoding: "utf8", mode: 0o600 });
+  chmodSync(tmp, 0o600);
+  renameSync(tmp, filePath);
+}
 
 export function constantTimeEquals(a: string, b: string): boolean {
   const left = Buffer.from(a, "utf8");
