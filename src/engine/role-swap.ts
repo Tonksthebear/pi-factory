@@ -26,7 +26,7 @@ import type {
   TransferredWatch,
 } from "../store/store.js";
 import { modelFamily, parseExpandedPipeline, type Pipeline, type QuestionItem, type Stage } from "./pipeline.js";
-import { orchestratorInstructions, reviewerInstructions, reviewMessage, shapingPrompt, stageMessage, workerInstructions } from "./prompts.js";
+import { delegateInstructions, leadInstructions, orchestratorInstructions, reviewerInstructions, reviewMessage, shapingPrompt, workerInstructions, workerStagePrompt } from "./prompts.js";
 import type { StopManager } from "./stops.js";
 
 export const SWAP_ROLES = ["worker", "respondent", "orchestrator", "delegate", "lead"] as const;
@@ -1039,7 +1039,8 @@ export function createRoleSwap(deps: RoleSwapDeps) {
           const reservedIds = JSON.parse(curSwap.reserved_watch_ids_json) as string[];
           const moved = store.moveSelectedWatches(swap.from_thread_id, newThreadId, reservedIds);
           store.completeRoleSwap(swapId, newThreadId, moved);
-          const handoff = `You are taking over ${task.key} from thread ${swap.from_thread_id}. Reason for swap: ${swap.reason}\n\n${stageMessage(nowTask, stage, nowTask.checkout_path!)}`;
+          const children = store.childTasks(task.key);
+          const handoff = `You are taking over ${task.key} from thread ${swap.from_thread_id}. Reason for swap: ${swap.reason}\n\n${workerStagePrompt(nowTask, stage, nowTask.checkout_path!, children)}`;
           deps.message(task.key, newThreadId, handoff, "worker");
           deps.event(task.key, "swap_adopted", "factory", `Adopted replacement worker ${newThreadId} (${swap.provider_id} ${swap.model}) for ${task.key}.`);
           return true;
@@ -1160,7 +1161,7 @@ export function createRoleSwap(deps: RoleSwapDeps) {
           ...(roleOverrides?.reasoningLevel === undefined ? {} : { reasoningLevel: roleOverrides.reasoningLevel }),
           ...(roleOverrides?.permissionMode === undefined ? {} : { permissionMode: roleOverrides.permissionMode }),
           cwd: project.repo_path,
-          instructions: `You are the Factory delegate for project ${swap.project_id}.`,
+          instructions: delegateInstructions(swap.project_id),
           creationKey: `swap:${swapId}`,
         });
         const adopted = deps.atomic(() => {
@@ -1241,7 +1242,11 @@ export function createRoleSwap(deps: RoleSwapDeps) {
           ...(roleOverrides?.reasoningLevel === undefined ? {} : { reasoningLevel: roleOverrides.reasoningLevel }),
           ...(roleOverrides?.permissionMode === undefined ? {} : { permissionMode: roleOverrides.permissionMode }),
           cwd: project.repo_path,
-          instructions: isSlice ? `You are the slice lead for ${meta.sliceName} in project ${swap.project_id}.` : `You are the task lead for ${swap.task_key}.`,
+          instructions: leadInstructions(
+            isSlice
+              ? { kind: "slice", projectId: swap.project_id, sliceName: meta.sliceName ?? "slice" }
+              : { kind: "task", taskKey: swap.task_key! },
+          ),
           creationKey: `swap:${swapId}`,
         });
         const adopted = deps.atomic(() => {

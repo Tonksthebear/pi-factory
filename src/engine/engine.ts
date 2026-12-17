@@ -93,12 +93,11 @@ import { PRIORITY_MAX, PRIORITY_MIN } from "./priority.js";
 import {
   amendmentMessage,
   findingsMessage,
-  goalVerifyContext,
   proofsOf,
   reviewerInstructions,
   reviewMessage,
-  stageMessage,
   workerInstructions,
+  workerStagePrompt,
 } from "./prompts.js";
 import { parseRoleAgents, withRoleAgents, type RoleAgent, type RoleAgents } from "./role-agents.js";
 import { createRoleSwap, type SwapThreadInput, type SwapThreadResult } from "./role-swap.js";
@@ -1687,11 +1686,7 @@ export class Engine {
       }
       this.store.updateTask(key, { worker_thread_id: threadId });
       const children = this.store.childTasks(key);
-      const basePrompt = stageMessage(now, stage, now.checkout_path!);
-      const fullPrompt =
-        children.length > 0 && !stage.gate.some((item) => item.kind === "children-done")
-          ? `${basePrompt}\n\n## Completed child tasks\n${goalVerifyContext(now, children)}`
-          : basePrompt;
+      const fullPrompt = workerStagePrompt(now, stage, now.checkout_path!, children);
       this.#message(key, threadId, fullPrompt, "worker");
       this.#event(key, "worker", "factory", `${stage.label}: worker thread ${threadId} (${stage.role.providerId} ${stage.role.model}).`);
       return "recorded";
